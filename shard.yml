@@ -1,0 +1,19 @@
+name: querious-distributed
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Distributed multi-node query execution over Apache Arrow Flight and Substrait for Querious.
+
+crystal: '>= 1.22.0'
+license: MIT
+
+dependencies:
+  querious-flight:
+    github: querious-cr/flight
+    branch: main
+  querious-substrait:
+    github: querious-cr/substrait
+    branch: main
