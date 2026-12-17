@@ -1,0 +1,607 @@
+require "./distributed"
+
+module Querious
+  module Distributed
+    # A single half-open time sub-window `[start_ns, end_ns)` produced by `TimeRangeSplitter`.
+    struct TimeWindow
+      getter start_ns : Int64
+      getter end_ns : Int64
+      getter? aligned : Bool
+
+      def initialize(@start_ns : Int64, @end_ns : Int64, @aligned : Bool = true)
+      end
+
+      # Returns `true` when this bucket is strictly older than the cache safety
+      # horizon (`now_ns - safety_lag_ns`) and therefore immutable & safe to cache.
+      def immutable?(now_ns : Int64, safety_lag_ns : Int64) : Bool
+        @end_ns < (now_ns - safety_lag_ns)
+      end
+    end
+
+    # Splits a long time-range query `[start_ns, end_ns)` into interval-aligned
+    # sub-windows (e.g. 1 hour or 1 day) so interior historical buckets share
+    # identical cache keys across overlapping queries and execute in parallel.
+    module TimeRangeSplitter
+      extend self
+
+      def split(start_ns : Int64, end_ns : Int64, split_interval : Time::Span) : Array(TimeWindow)
+        split(start_ns, end_ns, split_interval.total_nanoseconds.to_i64)
+      end
+
+      def split(start_ns : Int64, end_ns : Int64, split_interval_ns : Int64) : Array(TimeWindow)
+        raise ArgumentError.new("split_interval_ns must be > 0, got #{split_interval_ns}") if split_interval_ns <= 0_i64
+        return [] of TimeWindow if end_ns <= start_ns
+
+        windows = [] of TimeWindow
+        cursor = start_ns
+
+        while cursor < end_ns
+          next_aligned = ((cursor // split_interval_ns) + 1_i64) * split_interval_ns
+          win_end = next_aligned < end_ns ? next_aligned : end_ns
+          is_aligned = (cursor % split_interval_ns == 0_i64) && (win_end % split_interval_ns == 0_i64)
+          windows << TimeWindow.new(cursor, win_end, aligned: is_aligned)
+          cursor = win_end
+        end
+
+        windows
+      end
+    end
+
+    # Deterministic composite cache key for `QueryResultCache`.
+    struct QueryCacheKey
+      getter tenant_id : String
+      getter normalized_query_hash : UInt64
+      getter bucket_start_ns : Int64
+      getter bucket_end_ns : Int64
+
+      def initialize(
+        @tenant_id : String,
+        @normalized_query_hash : UInt64,
+        @bucket_start_ns : Int64,
+        @bucket_end_ns : Int64,
+      )
+      end
+    end
+
+    # Thread-safe, byte-bounded LRU cache for immutable historical sub-window
+    # query results with deterministic off-GC `RecordBatch#retain` / `#release`
+    # ownership and hit/miss/eviction metrics.
+    class QueryResultCache
+      DEFAULT_MAX_BYTES        = 256_i64 * 1024 * 1024
+      DEFAULT_CACHE_SAFETY_LAG = 5.minutes
+
+      private class CacheEntry
+        getter schema : Columnar::Schema
+        getter batches : Array(Columnar::RecordBatch)
+        getter byte_size : Int64
+
+        def initialize(
+          @schema : Columnar::Schema,
+          @batches : Array(Columnar::RecordBatch),
+          @byte_size : Int64,
+        )
+        end
+
+        def release : Nil
+          @batches.each(&.release)
+          @batches.clear
+        end
+      end
+
+      getter max_bytes : Int64
+      getter cache_safety_lag : Time::Span
+
+      @mutex = Mutex.new
+      @entries = {} of QueryCacheKey => CacheEntry
+      @current_bytes : Int64 = 0_i64
+      @hits = Atomic(Int64).new(0_i64)
+      @misses = Atomic(Int64).new(0_i64)
+      @evictions = Atomic(Int64).new(0_i64)
+      @skipped_mutable = Atomic(Int64).new(0_i64)
+
+      def initialize(
+        @max_bytes : Int64 = DEFAULT_MAX_BYTES,
+        @cache_safety_lag : Time::Span = DEFAULT_CACHE_SAFETY_LAG,
+      )
+        raise ArgumentError.new("max_bytes must be >= 0") if @max_bytes < 0_i64
+      end
+
+      def hit_count : Int64
+        @hits.get
+      end
+
+      def miss_count : Int64
+        @misses.get
+      end
+
+      def eviction_count : Int64
+        @evictions.get
+      end
+
+      def skipped_mutable_count : Int64
+        @skipped_mutable.get
+      end
+
+      def entry_count : Int32
+        @mutex.synchronize { @entries.size }
+      end
+
+      def current_bytes : Int64
+        @mutex.synchronize { @current_bytes }
+      end
+
+      def hit_rate : Float64
+        h = @hits.get
+        total = h + @misses.get
+        total == 0_i64 ? 0.0 : h.to_f64 / total.to_f64
+      end
+
+      # Returns `true` when `bucket_end_ns < now_ns - cache_safety_lag`.
+      def cacheable?(bucket_end_ns : Int64, now_ns : Int64 = Time.utc.to_unix_ns.to_i64) : Bool
+        lag_ns = @cache_safety_lag.total_nanoseconds.to_i64
+        bucket_end_ns < (now_ns - lag_ns)
+      end
+
+      # Looks up `key` in the LRU cache. On hit, promotes `key` to MRU and
+      # returns `{schema, retained_batches}` owned by caller (caller must `#release`).
+      def get(key : QueryCacheKey) : {Columnar::Schema, Array(Columnar::RecordBatch)}?
+        result = @mutex.synchronize do
+          if entry = @entries.delete(key)
+            # Re-insert at tail (most recently used)
+            @entries[key] = entry
+            {entry.schema, entry.batches.map(&.retain)}
+          else
+            nil
+          end
+        end
+
+        if result
+          @hits.add(1_i64)
+        else
+          @misses.add(1_i64)
+        end
+        result
+      end
+
+      # Inserts retained copies of `batches` into the cache if `bucket_end_ns`
+      # is immutable (`< now_ns - cache_safety_lag`) and `byte_size <= max_bytes`,
+      # evicting LRU entries as needed to stay within `max_bytes`.
+      # Does NOT take ownership of the caller's references.
+      def put(
+        key : QueryCacheKey,
+        schema : Columnar::Schema,
+        batches : Array(Columnar::RecordBatch),
+        now_ns : Int64 = Time.utc.to_unix_ns.to_i64,
+      ) : Bool
+        unless cacheable?(key.bucket_end_ns, now_ns)
+          @skipped_mutable.add(1_i64)
+          return false
+        end
+
+        byte_size = 0_i64
+        batches.each { |b| byte_size += ColumnarSpillCodec.estimate_batch_bytes(b) }
+        # Account for small fixed metadata overhead for empty-batch entries so
+        # unbounded empty entries cannot grow without limit.
+        effective_bytes = Math.max(byte_size, 64_i64)
+        return false if effective_bytes > @max_bytes
+
+        retained = batches.map(&.retain)
+        evicted_list = [] of CacheEntry
+
+        begin
+          @mutex.synchronize do
+            if old = @entries.delete(key)
+              @current_bytes -= old.byte_size
+              evicted_list << old
+            end
+
+            while (@current_bytes + effective_bytes) > @max_bytes && !@entries.empty?
+              _, oldest = @entries.shift
+              @current_bytes -= oldest.byte_size
+              @evictions.add(1_i64)
+              evicted_list << oldest
+            end
+
+            @entries[key] = CacheEntry.new(schema, retained, effective_bytes)
+            @current_bytes += effective_bytes
+          end
+        rescue ex
+          retained.each(&.release)
+          raise ex
+        ensure
+          evicted_list.each(&.release)
+        end
+
+        true
+      end
+
+      # Clears all cached entries and deterministically releases all off-GC batches.
+      def clear : Nil
+        evicted = @mutex.synchronize do
+          list = @entries.values
+          @entries.clear
+          @current_bytes = 0_i64
+          list
+        end
+        evicted.each(&.release)
+      end
+
+      def close : Nil
+        clear
+      end
+    end
+
+    # Result returned by `QueryFrontend#execute_time_range`.
+    class FrontendQueryResult
+      getter schema : Columnar::Schema
+      getter batches : Array(Columnar::RecordBatch)
+      getter warnings : Array(DistributedWarning)
+      getter windows : Array(TimeWindow)
+      getter cache_hits : Int32
+      getter cache_misses : Int32
+
+      @released = Atomic(Bool).new(false)
+
+      def initialize(
+        @schema : Columnar::Schema,
+        @batches : Array(Columnar::RecordBatch),
+        @warnings : Array(DistributedWarning),
+        @windows : Array(TimeWindow),
+        @cache_hits : Int32,
+        @cache_misses : Int32,
+      )
+      end
+
+      def row_count : Int64
+        @batches.sum(&.row_count).to_i64
+      end
+
+      def release : Nil
+        return if @released.swap(true)
+        @batches.each(&.release)
+        @batches.clear
+      end
+    end
+
+    # Query frontend combining `TimeRangeSplitter`, thread-safe LRU
+    # `QueryResultCache`, and parallel sub-window execution over
+    # `DistributedCoordinator` with exact multi-window result merging.
+    class QueryFrontend
+      DEFAULT_SPLIT_INTERVAL      = 1.hour
+      DEFAULT_MAX_PARALLEL_SPLITS = 8
+
+      getter coordinator : DistributedCoordinator
+      getter cache : QueryResultCache
+      getter split_interval : Time::Span
+      getter max_parallel_splits : Int32
+
+      @owns_cache : Bool
+
+      def initialize(
+        @coordinator : DistributedCoordinator,
+        cache : QueryResultCache? = nil,
+        @split_interval : Time::Span = DEFAULT_SPLIT_INTERVAL,
+        @max_parallel_splits : Int32 = DEFAULT_MAX_PARALLEL_SPLITS,
+        max_cache_bytes : Int64 = QueryResultCache::DEFAULT_MAX_BYTES,
+        cache_safety_lag : Time::Span = QueryResultCache::DEFAULT_CACHE_SAFETY_LAG,
+      )
+        raise ArgumentError.new("max_parallel_splits must be >= 1") if @max_parallel_splits < 1
+        if c = cache
+          @cache = c
+          @owns_cache = false
+        else
+          @cache = QueryResultCache.new(max_bytes: max_cache_bytes, cache_safety_lag: cache_safety_lag)
+          @owns_cache = true
+        end
+      end
+
+      def close : Nil
+        @cache.close if @owns_cache
+      end
+
+      # Normalizes SQL text (collapsing whitespace and stripping outer spaces)
+      # and computes a deterministic 64-bit FNV-1a hash for `QueryCacheKey`.
+      def self.normalize_query_hash(sql : String) : UInt64
+        normalized = sql.strip.gsub(/\s+/, " ")
+        h = 0xcbf29ce484222325_u64
+        normalized.each_byte do |b|
+          h ^= b.to_u64
+          h &*= 0x100000001b3_u64
+        end
+        h
+      end
+
+      # Injects `[start_ns, end_ns)` bounds into `sql_template`.
+      # Supports explicit `{{start_ns}}` / `{{end_ns}}` placeholders, or
+      # automatically adds `time_column >= start_ns AND time_column < end_ns`
+      # to the query's `WHERE` clause.
+      def self.inject_time_range(
+        sql_template : String,
+        time_column : String,
+        start_ns : Int64,
+        end_ns : Int64,
+      ) : String
+        if sql_template.includes?("{{start_ns}}") || sql_template.includes?("{{end_ns}}")
+          return sql_template
+            .gsub("{{start_ns}}", start_ns.to_s)
+            .gsub("{{end_ns}}", end_ns.to_s)
+        end
+
+        pred = "#{time_column} >= #{start_ns} AND #{time_column} < #{end_ns}"
+        if m = /\bWHERE\b/i.match(sql_template)
+          insert_pos = m.end.not_nil!
+          "#{sql_template[0...insert_pos]} (#{pred}) AND #{sql_template[insert_pos..]}"
+        elsif m = /\b(GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|OFFSET)\b/i.match(sql_template)
+          insert_pos = m.begin.not_nil!
+          "#{sql_template[0...insert_pos]} WHERE #{pred} #{sql_template[insert_pos..]}"
+        else
+          "#{sql_template} WHERE #{pred}"
+        end
+      end
+
+      # Splits `[start_ns, end_ns)` into aligned sub-windows on `split_interval`,
+      # checks `QueryResultCache` per bucket, executes missing sub-windows in
+      # parallel across workers (caching immutable historical buckets where
+      # `bucket_end_ns < now_ns - cache_safety_lag`), and merges all sub-window
+      # results cleanly (including exact Partial->Final merge for aggregates,
+      # TopN, GlobalSort, GlobalLimit, and Distinct!).
+      def execute_time_range(
+        sql_template : String,
+        start_ns : Int64,
+        end_ns : Int64,
+        time_column : String = "ts",
+        tenant_id : String = "default",
+        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        split_interval : Time::Span = @split_interval,
+        now_ns : Int64 = Time.utc.to_unix_ns.to_i64,
+        include_cold : Bool = false,
+        cold_worker_count : Int32? = nil,
+        cold_files : Array(String)? = nil,
+        session : Session? = nil,
+        headers : Hash(String, String)? = nil,
+        allow_partial_results : Bool = @coordinator.allow_partial_results?,
+      ) : FrontendQueryResult
+        windows = TimeRangeSplitter.split(start_ns, end_ns, split_interval)
+        query_hash = self.class.normalize_query_hash(sql_template)
+
+        # Plan once on a representative sub-window to determine merge semantics
+        # (PartialFinalAggregate vs Sort/TopN/Limit/Distinct vs ScanOnly).
+        sample_sql = self.class.inject_time_range(sql_template, time_column, start_ns, end_ns)
+        plan_sess = session || discover_session(pool, tenant_id, headers, include_cold, cold_worker_count, cold_files)
+        template_logical = plan_sess.sql(sample_sql).build
+        template_dist = @coordinator.planner.plan(template_logical)
+
+        if windows.empty?
+          return FrontendQueryResult.new(
+            template_dist.output_schema,
+            [] of Columnar::RecordBatch,
+            [] of DistributedWarning,
+            windows,
+            0,
+            0,
+          )
+        end
+
+        use_partial_agg = template_dist.stage_kind.partial_final_aggregate?
+        use_worker_stage = template_dist.stage_kind.top_n? ||
+                           template_dist.stage_kind.global_sort? ||
+                           template_dist.stage_kind.global_limit? ||
+                           template_dist.stage_kind.distinct?
+
+        # Parallel execution across sub-windows bounded by @max_parallel_splits
+        sem = Channel(Nil).new(@max_parallel_splits)
+        @max_parallel_splits.times { sem.send(nil) }
+
+        slot_results = Array({Columnar::Schema?, Array(Columnar::RecordBatch), Array(DistributedWarning), Bool, Exception?}).new(windows.size) do
+          {nil, [] of Columnar::RecordBatch, [] of DistributedWarning, false, nil}
+        end
+        done = Channel(Nil).new(windows.size)
+
+        windows.each_with_index do |win, idx|
+          cache_key = QueryCacheKey.new(tenant_id, query_hash, win.start_ns, win.end_ns)
+
+          # Fast synchronous cache lookup before spawning a fiber
+          if cached = @cache.get(cache_key)
+            slot_results[idx] = {cached[0], cached[1], [] of DistributedWarning, true, nil}
+            done.send(nil)
+            next
+          end
+
+          @coordinator.execution_context.spawn do
+            sem.receive
+            begin
+              sub_sql = self.class.inject_time_range(sql_template, time_column, win.start_ns, win.end_ns)
+              if use_partial_agg
+                sub_plan = @coordinator.planner.plan(plan_sess.sql(sub_sql).build)
+                p_sch, p_batches, p_warns = @coordinator.execute_partial_stage(
+                  sub_plan,
+                  pool: pool,
+                  include_cold: include_cold,
+                  cold_worker_count: cold_worker_count,
+                  allow_partial_results: allow_partial_results,
+                  tenant_id: tenant_id,
+                  headers: headers,
+                  cold_files: cold_files,
+                )
+                @cache.put(cache_key, p_sch, p_batches, now_ns: now_ns)
+                slot_results[idx] = {p_sch, p_batches, p_warns, false, nil}
+              elsif use_worker_stage
+                sub_plan = @coordinator.planner.plan(plan_sess.sql(sub_sql).build)
+                w_sch, w_batches, w_warns = @coordinator.execute_worker_stage(
+                  sub_plan,
+                  pool: pool,
+                  include_cold: include_cold,
+                  cold_worker_count: cold_worker_count,
+                  allow_partial_results: allow_partial_results,
+                  tenant_id: tenant_id,
+                  headers: headers,
+                  cold_files: cold_files,
+                )
+                @cache.put(cache_key, w_sch, w_batches, now_ns: now_ns)
+                slot_results[idx] = {w_sch, w_batches, w_warns, false, nil}
+              else
+                sub_res = @coordinator.execute_distributed_query(
+                  sub_sql,
+                  pool: pool,
+                  session: plan_sess,
+                  include_cold: include_cold,
+                  cold_worker_count: cold_worker_count,
+                  allow_partial_results: allow_partial_results,
+                  tenant_id: tenant_id,
+                  headers: headers,
+                  cold_files: cold_files,
+                )
+                # Transfer ownership of sub_res batches out so cache & merge stay leak-free
+                out_batches = sub_res.batches.map(&.retain)
+                out_schema = sub_res.schema
+                out_warns = sub_res.warnings.dup
+                sub_res.release
+                @cache.put(cache_key, out_schema, out_batches, now_ns: now_ns)
+                slot_results[idx] = {out_schema, out_batches, out_warns, false, nil}
+              end
+            rescue ex
+              slot_results[idx] = {nil, [] of Columnar::RecordBatch, [] of DistributedWarning, false, ex}
+            ensure
+              sem.send(nil)
+              done.send(nil)
+            end
+          end
+        end
+
+        windows.size.times { done.receive }
+
+        # Check for errors and aggregate all sub-window batches
+        first_err : Exception? = nil
+        all_batches = [] of Columnar::RecordBatch
+        all_warnings = [] of DistributedWarning
+        sub_schema : Columnar::Schema? = nil
+        hits = 0
+        misses = 0
+
+        slot_results.each do |sch, bs, ws, was_hit, ex|
+          if ex
+            first_err ||= ex
+            bs.each(&.release)
+          else
+            sub_schema ||= sch
+            all_batches.concat(bs)
+            all_warnings.concat(ws)
+            if was_hit
+              hits += 1
+            else
+              misses += 1
+            end
+          end
+        end
+
+        if err = first_err
+          all_batches.each(&.release)
+          raise err
+        end
+
+        # Merge sub-window outputs cleanly according to query kind
+        merged_batches = begin
+          merge_subwindow_batches(template_dist, sub_schema, all_batches, pool)
+        rescue ex
+          all_batches.each(&.release)
+          raise ex
+        end
+
+        FrontendQueryResult.new(
+          template_dist.output_schema,
+          merged_batches,
+          all_warnings,
+          windows,
+          hits,
+          misses,
+        )
+      end
+
+      private def merge_subwindow_batches(
+        dist_plan : DistributedPlan,
+        sub_schema : Columnar::Schema?,
+        sub_batches : Array(Columnar::RecordBatch),
+        pool : Columnar::MemoryPool,
+      ) : Array(Columnar::RecordBatch)
+        case dist_plan.stage_kind
+        when DistributedStageKind::PartialFinalAggregate
+          agg = dist_plan.aggregate_node.not_nil!
+          p_schema = sub_schema || PartialAggregateBuilder.partial_schema_for(agg)
+          begin
+            src = Physical::MemorySourceExec.new(p_schema, sub_batches)
+            final_exec = PartialAggregateBuilder.build_final(agg, src)
+            run_merge_plan(dist_plan.bind_coordinator_plan(final_exec), pool)
+          ensure
+            sub_batches.each(&.release)
+          end
+        when DistributedStageKind::TopN,
+             DistributedStageKind::GlobalSort,
+             DistributedStageKind::GlobalLimit,
+             DistributedStageKind::Distinct
+          begin
+            w_schema = sub_schema || dist_plan.worker_plan.schema
+            src = Physical::MemorySourceExec.new(w_schema, sub_batches)
+            # Re-apply outer sort/limit/distinct across combined sub-window results
+            run_merge_plan(dist_plan.bind_coordinator_plan(src), pool)
+          ensure
+            sub_batches.each(&.release)
+          end
+        else
+          # ScanOnly / non-re-aggregating queries: preserve sub-window batches in window order
+          sub_batches
+        end
+      end
+
+      private def run_merge_plan(bound_plan : LogicalPlan, pool : Columnar::MemoryPool) : Array(Columnar::RecordBatch)
+        runtime = RuntimeEnv.new(memory_pool: pool, execution_context: @coordinator.execution_context)
+        sess = Session.new(runtime)
+        phys = sess.planner.create_physical_plan(bound_plan, runtime, sess.config)
+        phys = sess.physical_optimizer.optimize(phys, PhysicalOptimizerConfig.new(target_partitions: 1))
+        if phys.output_partitions > 1
+          phys = Physical::CoalescePartitionsExec.new(phys)
+        end
+        ctx = TaskContext.new(runtime, query_timeout: @coordinator.leg_timeout)
+        phys.execute(0, ctx).collect_batches
+      end
+
+      private def discover_session(
+        pool : Columnar::MemoryPool,
+        tenant_id : String,
+        headers : Hash(String, String)?,
+        include_cold : Bool,
+        cold_worker_count : Int32?,
+        cold_files : Array(String)?,
+      ) : Session
+        workers = include_cold || cold_files ? (@coordinator.hot_workers + @coordinator.query_workers).uniq(&.worker_id) : @coordinator.hot_workers
+        raise Error.new("QueryFrontend has no available worker endpoints") if workers.empty?
+
+        sess = Session.new(RuntimeEnv.new(memory_pool: pool, execution_context: @coordinator.execution_context))
+        hdrs = {} of String => String
+        @coordinator.headers.each { |k, v| hdrs[k.downcase] = v }
+        hdrs["x-tenant-id"] = tenant_id
+        if extra = headers
+          extra.each { |k, v| hdrs[k.downcase] = v }
+        end
+
+        last_err : Exception? = nil
+        workers.each do |ep|
+          begin
+            flights = @coordinator.client_pool.with_client(ep.host, ep.port) do |client|
+              client.list_flights(headers: hdrs)
+            end
+            flights.each do |fi|
+              next if fi.descriptor.path.empty?
+              tname = fi.descriptor.path.join(".")
+              sch = Flight::WireCodec.decode_schema(fi.schema_bytes)
+              sess.register_table(tname, SchemaOnlyTable.new(sch))
+            end
+            return sess
+          rescue ex
+            last_err = ex
+          end
+        end
+        raise last_err || Error.new("QueryFrontend could not discover schemas from workers")
+      end
+    end
+  end
+end

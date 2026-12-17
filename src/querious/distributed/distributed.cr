@@ -1,4 +1,5 @@
 require "base64"
+require "json"
 require "querious-flight"
 require "querious-substrait"
 require "querious-cluster"
@@ -11,6 +12,12 @@ module Querious
   # Substrait Protobuf plan serialization (`Querious::Substrait`), and
   # cluster gossip topology (`Querious::Cluster`).
   module Distributed
+    # Strategy for assigning cold storage file splits across a `QueryWorker` fleet.
+    enum SplitAssignmentStrategy
+      ConsistentHash
+      RoundRobin
+    end
+
     # Network address and identity of a remote distributed worker node.
     struct WorkerEndpoint
       getter worker_id : String
@@ -43,11 +50,210 @@ module Querious
       end
     end
 
+    # Deterministically assigns a disjoint subset of `cold_files` to each worker
+    # in `workers` (ZERO duplicate cold storage scanning across the `QueryWorker`
+    # fleet, linear horizontal scaling across N workers).
+    #
+    # - `SplitAssignmentStrategy::ConsistentHash` (default): maps each file via
+    #   `Cluster::ConsistentHashRing` for cache-affine placement across queries.
+    # - `SplitAssignmentStrategy::RoundRobin`: sorts workers and files
+    #   lexicographically and deals files round-robin for strict count balance.
+    def self.assign_cold_splits(
+      cold_files : Array(String),
+      workers : Array(WorkerEndpoint),
+      strategy : SplitAssignmentStrategy = SplitAssignmentStrategy::ConsistentHash,
+    ) : Hash(WorkerEndpoint, Array(String))
+      assignments = {} of WorkerEndpoint => Array(String)
+      return assignments if workers.empty?
+
+      unique_workers = workers.uniq(&.worker_id).sort_by(&.worker_id)
+      unique_workers.each { |w| assignments[w] = [] of String }
+      return assignments if cold_files.empty?
+
+      unique_files = cold_files.uniq
+      case strategy
+      when SplitAssignmentStrategy::ConsistentHash
+        by_id = {} of String => WorkerEndpoint
+        unique_workers.each { |w| by_id[w.worker_id] = w }
+        ring = Cluster::ConsistentHashRing.new(unique_workers.map(&.worker_id))
+        unique_files.each do |file|
+          if wid = ring.node_for(file)
+            if ep = by_id[wid]?
+              assignments[ep] << file
+            end
+          end
+        end
+      when SplitAssignmentStrategy::RoundRobin
+        sorted_files = unique_files.sort
+        sorted_files.each_with_index do |file, idx|
+          ep = unique_workers[idx % unique_workers.size]
+          assignments[ep] << file
+        end
+      end
+
+      assignments
+    end
+
+    # Fiber-local context exposing the `assigned_files` split currently being
+    # scanned by a `FlightWorkerService` RPC.
+    module AssignedFilesContext
+      @@mutex = Mutex.new
+      @@by_fiber = {} of UInt64 => Array(String)
+
+      def self.current : Array(String)?
+        fid = Fiber.current.object_id
+        @@mutex.synchronize { @@by_fiber[fid]? }
+      end
+
+      def self.with_files(files : Array(String)?, &)
+        return yield if files.nil? || files.empty?
+        fid = Fiber.current.object_id
+        prev = @@mutex.synchronize do
+          old = @@by_fiber[fid]?
+          @@by_fiber[fid] = files
+          old
+        end
+        begin
+          yield
+        ensure
+          @@mutex.synchronize do
+            if prev
+              @@by_fiber[fid] = prev
+            else
+              @@by_fiber.delete(fid)
+            end
+          end
+        end
+      end
+    end
+
+    # Optional mixin for cold-storage `TableProvider`s that support restricting
+    # scans strictly to the coordinator-assigned disjoint file split (`assigned_files`).
+    module SplitFilterableTable
+      include TableProvider
+
+      abstract def scan_files(
+        files : Array(String),
+        projection : Array(Int32)?,
+        filters : Array(LogicalExpr),
+        fetch : Int64?,
+      ) : ExecutionPlan
+    end
+
+    # Wrapper `TableProvider` binding a `SplitFilterableTable` directly to a
+    # specific `assigned_files` list so even multi-fiber physical plans only scan
+    # the worker's assigned split.
+    private class SplitBoundTableProvider
+      include TableProvider
+
+      getter inner : SplitFilterableTable
+      getter files : Array(String)
+
+      def initialize(@inner : SplitFilterableTable, @files : Array(String))
+      end
+
+      def schema : Columnar::Schema
+        @inner.schema
+      end
+
+      def boundedness : Boundedness
+        @inner.boundedness
+      end
+
+      def statistics : TableStatistics?
+        @inner.statistics
+      end
+
+      def supports_filter_pushdown(filters : Array(LogicalExpr)) : Array(FilterPushdown)
+        @inner.supports_filter_pushdown(filters)
+      end
+
+      def scan(
+        projection : Array(Int32)?,
+        filters : Array(LogicalExpr),
+        fetch : Int64?,
+      ) : ExecutionPlan
+        @inner.scan_files(@files, projection, filters, fetch)
+      end
+    end
+
+    # In-memory file-sharded cold `TableProvider` mapping logical cold file paths
+    # to their `RecordBatch`es. Automatically restricts scans to `assigned_files`
+    # when invoked via `scan_files` or inside `AssignedFilesContext.with_files`,
+    # and records which files were scanned for observability/verification.
+    class ShardedColdTable
+      include SplitFilterableTable
+
+      getter schema : Columnar::Schema
+      getter file_batches : Hash(String, Array(Columnar::RecordBatch))
+
+      @scan_mutex = Mutex.new
+      @scanned_files = [] of String
+
+      def initialize(
+        @schema : Columnar::Schema,
+        @file_batches : Hash(String, Array(Columnar::RecordBatch)),
+      )
+      end
+
+      def boundedness : Boundedness
+        Boundedness::Bounded
+      end
+
+      def file_paths : Array(String)
+        @file_batches.keys
+      end
+
+      def scanned_files : Array(String)
+        @scan_mutex.synchronize { @scanned_files.dup }
+      end
+
+      def reset_scanned_files : Nil
+        @scan_mutex.synchronize { @scanned_files.clear }
+      end
+
+      def scan(
+        projection : Array(Int32)?,
+        filters : Array(LogicalExpr),
+        fetch : Int64?,
+      ) : ExecutionPlan
+        if assigned = AssignedFilesContext.current
+          return scan_files(assigned, projection, filters, fetch)
+        end
+        scan_files(@file_batches.keys, projection, filters, fetch)
+      end
+
+      def scan_files(
+        files : Array(String),
+        projection : Array(Int32)?,
+        filters : Array(LogicalExpr),
+        fetch : Int64?,
+      ) : ExecutionPlan
+        selected = [] of Columnar::RecordBatch
+        matched_paths = [] of String
+        files.each do |path|
+          if bs = @file_batches[path]?
+            matched_paths << path
+            selected.concat(bs)
+          end
+        end
+        @scan_mutex.synchronize { @scanned_files.concat(matched_paths) }
+        Physical::MemorySourceExec.new(@schema, selected, projection, fetch)
+      end
+
+      def release : Nil
+        @file_batches.each_value { |bs| bs.each(&.release) }
+        @file_batches.clear
+      end
+    end
+
     # Execution mode for `DoAction("execute_stage")` on a distributed worker.
     enum StageMode : Int32
-      Normal           = 0
-      PartialAggregate = 1
-      FinalAggregate   = 2
+      Normal            = 0
+      PartialAggregate  = 1
+      FinalAggregate    = 2
+      PartitionedJoin   = 3
+      PartitionedWindow = 4
     end
 
     # Upstream shuffle partition reference passed to Stage-2 reduce workers
@@ -144,6 +350,9 @@ module Querious
       getter stage_mode : StageMode
       getter upstream_sources : Array(UpstreamShuffleSource)
       getter partial_schema_bytes : Bytes?
+      getter assigned_files : Array(String)
+      getter right_upstream_sources : Array(UpstreamShuffleSource)
+      getter right_schema_bytes : Bytes?
 
       def initialize(
         @stage_id : String,
@@ -154,7 +363,26 @@ module Querious
         @stage_mode : StageMode = StageMode::Normal,
         @upstream_sources : Array(UpstreamShuffleSource) = [] of UpstreamShuffleSource,
         @partial_schema_bytes : Bytes? = nil,
+        @assigned_files : Array(String) = [] of String,
+        @right_upstream_sources : Array(UpstreamShuffleSource) = [] of UpstreamShuffleSource,
+        @right_schema_bytes : Bytes? = nil,
       )
+      end
+
+      def with_assigned_files(files : Array(String)) : StageRequest
+        StageRequest.new(
+          stage_id: @stage_id,
+          sql: @sql,
+          substrait_bytes: @substrait_bytes,
+          num_partitions: @num_partitions,
+          hash_key_columns: @hash_key_columns,
+          stage_mode: @stage_mode,
+          upstream_sources: @upstream_sources,
+          partial_schema_bytes: @partial_schema_bytes,
+          assigned_files: files,
+          right_upstream_sources: @right_upstream_sources,
+          right_schema_bytes: @right_schema_bytes,
+        )
       end
 
       def to_proto : Bytes
@@ -175,6 +403,15 @@ module Querious
         if ps = @partial_schema_bytes
           w.write_bytes_field_always(8, ps)
         end
+        @assigned_files.each do |f|
+          w.write_string_field_always(9, f)
+        end
+        @right_upstream_sources.each do |src|
+          w.write_message_field(10, src.to_proto)
+        end
+        if rs = @right_schema_bytes
+          w.write_bytes_field_always(11, rs)
+        end
         w.to_slice
       end
 
@@ -187,19 +424,25 @@ module Querious
         mode = StageMode::Normal
         upstream = [] of UpstreamShuffleSource
         partial_sch : Bytes? = nil
+        assigned_files = [] of String
+        right_upstream = [] of UpstreamShuffleSource
+        right_sch : Bytes? = nil
 
         r = Substrait::ProtoReader.new(bytes)
         r.each_field do |fn, wt|
           case fn
-          when 1 then stage_id = r.read_string
-          when 2 then sql = r.read_string
-          when 3 then substrait_bytes = r.read_bytes
-          when 4 then num_partitions = r.read_int32
-          when 5 then r.read_packed_int32(wt, hash_keys)
-          when 6 then mode = StageMode.from_value?(r.read_int32) || StageMode::Normal
-          when 7 then upstream << UpstreamShuffleSource.from_proto(r.read_bytes)
-          when 8 then partial_sch = r.read_bytes
-          else        r.skip(wt)
+          when 1  then stage_id = r.read_string
+          when 2  then sql = r.read_string
+          when 3  then substrait_bytes = r.read_bytes
+          when 4  then num_partitions = r.read_int32
+          when 5  then r.read_packed_int32(wt, hash_keys)
+          when 6  then mode = StageMode.from_value?(r.read_int32) || StageMode::Normal
+          when 7  then upstream << UpstreamShuffleSource.from_proto(r.read_bytes)
+          when 8  then partial_sch = r.read_bytes
+          when 9  then assigned_files << r.read_string
+          when 10 then right_upstream << UpstreamShuffleSource.from_proto(r.read_bytes)
+          when 11 then right_sch = r.read_bytes
+          else         r.skip(wt)
           end
         end
 
@@ -212,21 +455,34 @@ module Querious
           stage_mode: mode,
           upstream_sources: upstream,
           partial_schema_bytes: partial_sch,
+          assigned_files: assigned_files,
+          right_upstream_sources: right_upstream,
+          right_schema_bytes: right_sch,
         )
       end
     end
 
-    # Buffered shuffle output for a single executed stage on a worker node,
-    # tracked with a monotonic timestamp for TTL auto-cleanup.
+    # Buffered (in-memory + disk-spilled) shuffle output for a single executed
+    # stage on a worker node, tracked with a monotonic timestamp for TTL cleanup
+    # and reader refcounting so spill files are cleaned up safely on eviction.
     private class ShuffleStage
       getter schema : Columnar::Schema
       getter partitions : Array(Array(Columnar::RecordBatch))
+      getter spill_files : Array(Array(SpillFile))
+      getter disk_manager : DiskManager?
       getter created_at : Time::Instant
       property last_accessed : Time::Instant
+
+      @state_mutex = Mutex.new
+      @active_readers = 0
+      @release_requested = false
+      @released = false
 
       def initialize(
         @schema : Columnar::Schema,
         @partitions : Array(Array(Columnar::RecordBatch)),
+        @spill_files : Array(Array(SpillFile)) = Array(Array(SpillFile)).new(@partitions.size) { [] of SpillFile },
+        @disk_manager : DiskManager? = nil,
         @created_at : Time::Instant = Time.instant,
       )
         @last_accessed = @created_at
@@ -240,10 +496,58 @@ module Querious
         (now - @last_accessed) >= ttl
       end
 
+      def spilled? : Bool
+        @spill_files.any? { |sf| !sf.empty? }
+      end
+
+      def retain_reader : Bool
+        @state_mutex.synchronize do
+          return false if @released || @release_requested
+          @active_readers += 1
+          true
+        end
+      end
+
+      def release_reader : Nil
+        should_finalize = @state_mutex.synchronize do
+          @active_readers -= 1 if @active_readers > 0
+          if @release_requested && @active_readers == 0 && !@released
+            @released = true
+            true
+          else
+            false
+          end
+        end
+        finalize_resources if should_finalize
+      end
+
       def release : Nil
+        should_finalize = @state_mutex.synchronize do
+          @release_requested = true
+          if @active_readers == 0 && !@released
+            @released = true
+            true
+          else
+            false
+          end
+        end
+        finalize_resources if should_finalize
+      end
+
+      private def finalize_resources : Nil
         @partitions.each do |part|
           part.each(&.release)
           part.clear
+        end
+        if dm = @disk_manager
+          @spill_files.each do |spills|
+            spills.each do |sf|
+              dm.delete_spill(sf) rescue nil
+            end
+            spills.clear
+          end
+        else
+          @spill_files.each(&.clear)
         end
       end
     end
@@ -252,33 +556,42 @@ module Querious
     #
     # Supports:
     # - `DoAction("execute_stage")`: runs SQL or Substrait Protobuf `LogicalPlan`
-    #   in `StageMode::Normal`, `StageMode::PartialAggregate`, or
-    #   `StageMode::FinalAggregate` (worker-to-worker hash shuffle via pooled
-    #   `FlightClientPool`), optionally hash-repartitions output across
-    #   `0...num_partitions`, stores shuffle partitions with TTL auto-cleanup,
-    #   and returns the encoded output `Schema`.
+    #   in `StageMode::Normal`, `PartialAggregate`, `FinalAggregate`,
+    #   `PartitionedJoin`, or `PartitionedWindow`, optionally filters cold scans
+    #   strictly to `req.assigned_files`, hash-repartitions output across
+    #   `0...num_partitions`, spills large shuffle buffers to disk via
+    #   `DiskManager` + `ColumnarSpillCodec` when `shuffle_memory_budget` is
+    #   exceeded, and tracks TTL auto-cleanup.
     # - `DoAction("clear_stage")`: deterministically releases all shuffle batches
-    #   for the given `stage_id`.
+    #   and deletes spilled shuffle files for `stage_id`.
+    # - `DoAction("clear_broadcast")`: deregisters and releases a broadcast table.
     # - `DoAction("health")`: returns `"ok"`.
     # - `DoGet("shuffle:<stage_id>:<partition_id>")`: streams stored shuffle
-    #   partition batches (retaining references so worker ownership stays intact).
-    # - `DoGet("sql:<sql>")` / `DoGet("substrait:<raw|base64>")`: executes a
-    #   query directly and streams batches live.
+    #   partition batches (including streaming from disk spill files!).
+    # - `DoGet("files:<json_array>\0<inner>")` / `DoGet("sql:...")` /
+    #   `DoGet("substrait:...")`: executes a query directly (restricted to
+    #   `assigned_files` when present) and streams batches live.
     class FlightWorkerService
       include Flight::FlightService
 
       DEFAULT_STAGE_TTL = 5.minutes
+      BROADCAST_PREFIX  = "__broadcast_"
 
       getter session : Session
       getter worker_id : String
       property location_uri : String
       getter stage_ttl : Time::Span
       getter client_pool : Flight::FlightClientPool
+      getter disk_manager : DiskManager?
+      getter shuffle_memory_budget : Int64?
 
       @shuffle_mutex = Mutex.new
       @shuffle_stages = {} of String => ShuffleStage
       @ingested_tables = [] of MemoryTable
+      @broadcast_tables = {} of String => MemoryTable
       @owns_pool : Bool
+      @shuffle_spilled_bytes = Atomic(Int64).new(0_i64)
+      @shuffle_spill_files_count = Atomic(Int64).new(0_i64)
 
       def initialize(
         @session : Session,
@@ -286,7 +599,10 @@ module Querious
         @location_uri : String = "grpc://127.0.0.1:8815",
         @stage_ttl : Time::Span = DEFAULT_STAGE_TTL,
         client_pool : Flight::FlightClientPool? = nil,
+        @disk_manager : DiskManager? = nil,
+        @shuffle_memory_budget : Int64? = nil,
       )
+        @disk_manager ||= @session.runtime_env.disk_manager
         if cp = client_pool
           @client_pool = cp
           @owns_pool = false
@@ -294,6 +610,14 @@ module Querious
           @client_pool = Flight::FlightClientPool.new
           @owns_pool = true
         end
+      end
+
+      def shuffle_spilled_bytes : Int64
+        @shuffle_spilled_bytes.get
+      end
+
+      def shuffle_spill_files_count : Int64
+        @shuffle_spill_files_count.get
       end
 
       def get_flight_info(descriptor : Flight::FlightDescriptor) : Flight::FlightInfo
@@ -326,7 +650,8 @@ module Querious
         default_sch = @session.default_catalog.schema?(@session.default_schema_name)
         return [] of Flight::FlightInfo unless default_sch
 
-        default_sch.table_names.sort!.map do |tname|
+        default_sch.table_names.sort!.compact_map do |tname|
+          next nil if tname.starts_with?(BROADCAST_PREFIX)
           get_flight_info(Flight::FlightDescriptor.for_path([tname]))
         end
       end
@@ -334,19 +659,34 @@ module Querious
       def do_get(ticket : Flight::Ticket) : RecordBatchStream
         raw = ticket.ticket
 
+        assigned_files : Array(String)? = nil
+        if has_prefix?(raw, "files:")
+          sep_idx = raw.index(0_u8)
+          if sep_idx
+            files_json = String.new(raw[6...sep_idx])
+            assigned_files = Array(String).from_json(files_json)
+            raw = raw[(sep_idx + 1)..]
+          end
+        end
+
         if has_prefix?(raw, "shuffle:")
           return stream_shuffle_partition(String.new(raw[8..]))
-        elsif has_prefix?(raw, "substrait:")
-          plan = decode_substrait_payload(raw[10..])
-          return @session.execute_stream(plan)
-        elsif has_prefix?(raw, "sql:")
-          sql = String.new(raw[4..])
-          return @session.execute_stream(@session.sql(sql))
-        elsif has_prefix?(raw, "table:")
-          tname = String.new(raw[6..])
-          return @session.execute_stream(@session.table(tname))
-        else
-          return @session.execute_stream(@session.sql(String.new(raw)))
+        end
+
+        cancel = Flight::RequestContext.current.try(&.cancellation) || CancellationToken.new
+        exec_with_assigned(assigned_files) do
+          plan : LogicalPlan = if has_prefix?(raw, "substrait:")
+                                 decode_substrait_payload(raw[10..])
+                               elsif has_prefix?(raw, "sql:")
+                                 @session.sql(String.new(raw[4..])).build
+                               elsif has_prefix?(raw, "table:")
+                                 @session.table(String.new(raw[6..])).build
+                               else
+                                 @session.sql(String.new(raw)).build
+                               end
+
+          plan = bind_assigned_files(plan, assigned_files) if assigned_files
+          @session.execute_stream(plan, cancel)
         end
       end
 
@@ -358,7 +698,16 @@ module Querious
         table_name = descriptor.path.empty? ? "flight_put" : descriptor.path.join(".")
         total_rows = batches.sum(&.row_count).to_i64
         tbl = @session.register_batches(table_name, schema, batches)
-        @shuffle_mutex.synchronize { @ingested_tables << tbl }
+        @shuffle_mutex.synchronize do
+          if table_name.starts_with?(BROADCAST_PREFIX)
+            if old = @broadcast_tables.delete(table_name)
+              old.release
+            end
+            @broadcast_tables[table_name] = tbl
+          else
+            @ingested_tables << tbl
+          end
+        end
         Flight::PutResult.new("rows=#{total_rows}".to_slice)
       end
 
@@ -370,13 +719,15 @@ module Querious
           execute_stage_action(action.body)
         when "clear_stage"
           clear_stage_action(String.new(action.body))
+        when "clear_broadcast"
+          clear_broadcast_action(String.new(action.body))
         else
           raise UnsupportedError.new("Unknown distributed worker action: #{action.type.inspect}")
         end
       end
 
-      # Evicts and deterministically releases all shuffle stages that have
-      # exceeded `stage_ttl`, preventing worker RAM leaks if a coordinator crashes.
+      # Evicts and deterministically releases all shuffle stages (and deletes
+      # any associated disk spill files) that have exceeded `stage_ttl`.
       def reap_expired_stages : Int32
         expired = [] of ShuffleStage
         now = Time.instant
@@ -401,11 +752,17 @@ module Querious
         @shuffle_mutex.synchronize { @shuffle_stages.size }
       end
 
-      # Deterministically releases all buffered shuffle batches, ingested tables, and pooled clients.
+      # Deterministically releases all buffered shuffle batches, spilled files,
+      # broadcast/ingested tables, and pooled clients.
       def release_all : Nil
         @shuffle_mutex.synchronize do
           @shuffle_stages.each_value(&.release)
           @shuffle_stages.clear
+          @broadcast_tables.each do |name, tbl|
+            @session.default_catalog.schema?(@session.default_schema_name).try(&.deregister_table(name))
+            tbl.release
+          end
+          @broadcast_tables.clear
           @ingested_tables.each(&.release)
           @ingested_tables.clear
         end
@@ -425,11 +782,20 @@ module Querious
                  raise Error.new("execute_stage requires either sql or substrait_bytes")
                end
 
+        assigned = req.assigned_files.empty? ? nil : req.assigned_files
+        plan = bind_assigned_files(plan, assigned) if assigned
+
         num_parts = Math.max(1, req.num_partitions)
         buckets = Array(Array(Columnar::RecordBatch)).new(num_parts) { [] of Columnar::RecordBatch }
+        spill_buckets = Array(Array(SpillFile)).new(num_parts) { [] of SpillFile }
         pool = @session.memory_pool
+        dm = @disk_manager
+        budget = @shuffle_memory_budget
+        buffered_bytes = 0_i64
 
-        stream = execute_stage_stream(req, plan)
+        stream = exec_with_assigned(assigned) do
+          execute_stage_stream(req, plan)
+        end
         out_schema = stream.schema
         rr = 0
 
@@ -441,24 +807,37 @@ module Querious
             end
 
             if num_parts == 1
+              buffered_bytes += ColumnarSpillCodec.estimate_batch_bytes(batch)
               buckets[0] << batch
             elsif !req.hash_key_columns.empty?
               begin
-                hash_repartition_batch(batch, req.hash_key_columns, num_parts, buckets, pool)
+                buffered_bytes += hash_repartition_batch(batch, req.hash_key_columns, num_parts, buckets, pool)
               ensure
                 batch.release
               end
             else
+              buffered_bytes += ColumnarSpillCodec.estimate_batch_bytes(batch)
               buckets[rr % num_parts] << batch
               rr += 1
+            end
+
+            # Spill buffered shuffle partitions to disk when exceeding shuffle_memory_budget!
+            if dm && budget && buffered_bytes >= budget
+              spill_all_buckets!(buckets, spill_buckets, dm, pool)
+              buffered_bytes = 0_i64
             end
           end
         rescue ex
           buckets.each { |part| part.each(&.release) }
+          if dm
+            spill_buckets.each do |spills|
+              spills.each { |sf| dm.delete_spill(sf) rescue nil }
+            end
+          end
           raise ex
         end
 
-        stage = ShuffleStage.new(out_schema, buckets)
+        stage = ShuffleStage.new(out_schema, buckets, spill_buckets, dm)
         @shuffle_mutex.synchronize do
           if old = @shuffle_stages.delete(req.stage_id)
             old.release
@@ -467,6 +846,42 @@ module Querious
         end
 
         [Flight::ActionResult.new(Flight::WireCodec.encode_schema(out_schema))]
+      end
+
+      private def spill_all_buckets!(
+        buckets : Array(Array(Columnar::RecordBatch)),
+        spill_buckets : Array(Array(SpillFile)),
+        dm : DiskManager,
+        pool : Columnar::MemoryPool,
+      ) : Nil
+        buckets.each_with_index do |part, p_idx|
+          next if part.empty?
+          sf = dm.spill_batches(part, pool)
+          spill_buckets[p_idx] << sf
+          @shuffle_spilled_bytes.add(sf.bytes_written)
+          @shuffle_spill_files_count.add(1_i64)
+          part.each(&.release)
+          part.clear
+        end
+      end
+
+      private def exec_with_assigned(assigned : Array(String)?, &)
+        AssignedFilesContext.with_files(assigned) { yield }
+      end
+
+      private def bind_assigned_files(node : LogicalPlan, files : Array(String)) : LogicalPlan
+        if node.is_a?(Plan::TableScan)
+          prov = node.provider
+          if prov.is_a?(SplitFilterableTable)
+            bound = SplitBoundTableProvider.new(prov, files)
+            return Plan::TableScan.new(node.table_name, bound, node.projection, node.filters, node.fetch)
+          end
+          return node
+        end
+        kids = node.children
+        return node if kids.empty?
+        new_kids = kids.map { |c| bind_assigned_files(c, files) }
+        node.with_new_children(new_kids)
       end
 
       private def extract_aggregate_root(plan : LogicalPlan) : {Plan::Aggregate, Plan::Projection?}
@@ -484,6 +899,36 @@ module Querious
         end
       end
 
+      private def extract_join_root(plan : LogicalPlan) : Plan::Join
+        case plan
+        when Plan::Join
+          plan
+        when Plan::Projection
+          if plan.input.is_a?(Plan::Join)
+            plan.input.as(Plan::Join)
+          else
+            raise Error.new("Expected Plan::Join root, got Projection(#{plan.input.class})")
+          end
+        else
+          raise Error.new("Expected Plan::Join root, got #{plan.class}")
+        end
+      end
+
+      private def extract_window_root(plan : LogicalPlan) : Plan::Window
+        case plan
+        when Plan::Window
+          plan
+        when Plan::Projection
+          if plan.input.is_a?(Plan::Window)
+            plan.input.as(Plan::Window)
+          else
+            raise Error.new("Expected Plan::Window root, got Projection(#{plan.input.class})")
+          end
+        else
+          raise Error.new("Expected Plan::Window root, got #{plan.class}")
+        end
+      end
+
       private def execute_stage_stream(req : StageRequest, plan : LogicalPlan) : RecordBatchStream
         cancel = Flight::RequestContext.current.try(&.cancellation) || CancellationToken.new
         case req.stage_mode
@@ -494,15 +939,7 @@ module Querious
             child_exec = Physical::CoalescePartitionsExec.new(child_exec)
           end
           partial_exec = PartialAggregateBuilder.build_partial(agg, child_exec)
-          ctx = TaskContext.new(
-            @session.runtime_env,
-            cancel,
-            max_groups: @session.config.max_groups,
-            query_timeout: @session.config.query_timeout,
-            disk_manager: @session.runtime_env.disk_manager,
-            spill_memory_budget: @session.config.spill_memory_budget || @session.runtime_env.spill_memory_budget,
-          )
-          partial_exec.execute(0, ctx)
+          partial_exec.execute(0, build_task_context(cancel))
         when StageMode::FinalAggregate
           agg, root_proj = extract_aggregate_root(plan)
           ps_bytes = req.partial_schema_bytes ||
@@ -524,18 +961,67 @@ module Querious
             exprs = rp.exprs.map { |e| PhysicalExprCompiler.compile(e, in_sch) }
             final_exec = Physical::ProjectionExec.new(final_exec, exprs, rp.schema)
           end
-          ctx = TaskContext.new(
-            @session.runtime_env,
-            cancel,
-            max_groups: @session.config.max_groups,
-            query_timeout: @session.config.query_timeout,
-            disk_manager: @session.runtime_env.disk_manager,
-            spill_memory_budget: @session.config.spill_memory_budget || @session.runtime_env.spill_memory_budget,
+          final_exec.execute(0, build_task_context(cancel))
+        when StageMode::PartitionedJoin
+          join = extract_join_root(plan)
+          ls_bytes = req.partial_schema_bytes ||
+                     raise Error.new("StageMode::PartitionedJoin requires partial_schema_bytes (left schema)")
+          rs_bytes = req.right_schema_bytes ||
+                     raise Error.new("StageMode::PartitionedJoin requires right_schema_bytes (right schema)")
+          left_schema = Flight::WireCodec.decode_schema(ls_bytes)
+          right_schema = Flight::WireCodec.decode_schema(rs_bytes)
+          fwd_headers = forward_auth_headers
+
+          left_sources = req.upstream_sources.map do |us|
+            {WorkerEndpoint.new(us.worker_id, us.host, us.port), Flight::Ticket.new(us.ticket)}
+          end
+          right_sources = req.right_upstream_sources.map do |us|
+            {WorkerEndpoint.new(us.worker_id, us.host, us.port), Flight::Ticket.new(us.ticket)}
+          end
+
+          left_ex = FlightExchangeExec.new(left_schema, left_sources, client_pool: @client_pool, headers: fwd_headers)
+          right_ex = FlightExchangeExec.new(right_schema, right_sources, client_pool: @client_pool, headers: fwd_headers)
+
+          left_keys = join.on.map { |lk, _| left_schema.index_of(lk) }
+          right_keys = join.on.map { |_, rk| right_schema.index_of(rk) }
+
+          join_exec = Physical::HashJoinExec.new(
+            left_ex,
+            right_ex,
+            left_keys,
+            right_keys,
+            join.join_type,
+            join.schema,
           )
-          final_exec.execute(0, ctx)
+          join_exec.execute(0, build_task_context(cancel))
+        when StageMode::PartitionedWindow
+          win = extract_window_root(plan)
+          in_bytes = req.partial_schema_bytes ||
+                     raise Error.new("StageMode::PartitionedWindow requires partial_schema_bytes (window input schema)")
+          in_schema = Flight::WireCodec.decode_schema(in_bytes)
+          fwd_headers = forward_auth_headers
+          sources = req.upstream_sources.map do |us|
+            {WorkerEndpoint.new(us.worker_id, us.host, us.port), Flight::Ticket.new(us.ticket)}
+          end
+          exchange = FlightExchangeExec.new(in_schema, sources, client_pool: @client_pool, headers: fwd_headers)
+          bound_scan = Plan::TableScan.new("__window_input", BoundExecutionTable.new(exchange))
+          bound_win = Plan::Window.new(bound_scan, win.window_exprs)
+          win_exec = @session.planner.create_physical_plan(bound_win, @session.runtime_env, @session.config)
+          win_exec.execute(0, build_task_context(cancel))
         else
           @session.execute_stream(plan, cancel)
         end
+      end
+
+      private def build_task_context(cancel : CancellationToken) : TaskContext
+        TaskContext.new(
+          @session.runtime_env,
+          cancel,
+          max_groups: @session.config.max_groups,
+          query_timeout: @session.config.query_timeout,
+          disk_manager: @disk_manager || @session.runtime_env.disk_manager,
+          spill_memory_budget: @session.config.spill_memory_budget || @session.runtime_env.spill_memory_budget,
+        )
       end
 
       private def forward_auth_headers : Hash(String, String)?
@@ -557,23 +1043,50 @@ module Querious
         [Flight::ActionResult.new("cleared".to_slice)]
       end
 
+      private def clear_broadcast_action(table_name : String) : Array(Flight::ActionResult)
+        tbl = @shuffle_mutex.synchronize do
+          @session.default_catalog.schema?(@session.default_schema_name).try(&.deregister_table(table_name))
+          @broadcast_tables.delete(table_name)
+        end
+        tbl.try(&.release)
+        [Flight::ActionResult.new("cleared".to_slice)]
+      end
+
       private def stream_shuffle_partition(spec : String) : RecordBatchStream
         reap_expired_stages
         sep = spec.rindex(':') || raise Error.new("Malformed shuffle ticket #{spec.inspect}; expected <stage_id>:<partition_id>")
         stage_id = spec[0...sep]
         part_id = spec[(sep + 1)..].to_i? || raise Error.new("Invalid shuffle partition id in #{spec.inspect}")
 
-        schema, retained_batches = @shuffle_mutex.synchronize do
+        schema, retained_batches, spills, dm, stage_ref = @shuffle_mutex.synchronize do
           stage = @shuffle_stages[stage_id]? || raise Error.new("Shuffle stage #{stage_id.inspect} not found on worker #{@worker_id}")
           stage.touch
           if part_id < 0 || part_id >= stage.partitions.size
             raise IndexOutOfBoundsError.new("Shuffle partition #{part_id} out of range 0...#{stage.partitions.size}")
           end
-          snapshot = stage.partitions[part_id].map(&.retain)
-          {stage.schema, snapshot}
+          part_spills = stage.spill_files[part_id]
+          if part_spills.empty?
+            snapshot = stage.partitions[part_id].map(&.retain)
+            {stage.schema, snapshot, [] of SpillFile, nil.as(DiskManager?), nil.as(ShuffleStage?)}
+          else
+            raise Error.new("Shuffle stage #{stage_id.inspect} is being released") unless stage.retain_reader
+            snapshot = stage.partitions[part_id].map(&.retain)
+            {stage.schema, snapshot, part_spills.dup, stage.disk_manager, stage.as(ShuffleStage?)}
+          end
         end
 
-        ShufflePartitionStream.new(schema, retained_batches)
+        if spills.empty?
+          ShufflePartitionStream.new(schema, retained_batches)
+        else
+          SpilledShufflePartitionStream.new(
+            schema,
+            spills,
+            retained_batches,
+            dm.not_nil!,
+            @session.memory_pool,
+            stage_ref.not_nil!,
+          )
+        end
       end
 
       private def hash_repartition_batch(
@@ -582,7 +1095,8 @@ module Querious
         num_partitions : Int32,
         buckets : Array(Array(Columnar::RecordBatch)),
         pool : Columnar::MemoryPool,
-      ) : Nil
+      ) : Int64
+        added_bytes = 0_i64
         dense = raw_batch.filtered? ? Columnar::Kernels.compact(raw_batch, pool) : raw_batch.retain
         key_cols = Array(Columnar::ColumnArray).new(key_indices.size)
 
@@ -616,7 +1130,9 @@ module Querious
                 begin
                   dense.columns.each { |c| out_cols << Columnar::Kernels.take(c, sel, pool) }
                   out_ops = dense.ops.try { |o| Columnar::Kernels.take_primitive(o, sel, pool) }
-                  buckets[p] << Columnar::RecordBatch.new(dense.schema, out_cols, rows.size, nil, out_ops)
+                  part_batch = Columnar::RecordBatch.new(dense.schema, out_cols, rows.size, nil, out_ops)
+                  added_bytes += ColumnarSpillCodec.estimate_batch_bytes(part_batch)
+                  buckets[p] << part_batch
                 rescue ex
                   out_cols.each(&.release)
                   raise ex
@@ -632,13 +1148,13 @@ module Querious
           key_cols.each(&.release)
           dense.release
         end
+        added_bytes
       end
 
       private def decode_substrait_payload(payload : Bytes) : LogicalPlan
         begin
           Substrait.from_bytes(payload, @session)
         rescue raw_err : Error
-          # Fallback: support base64-encoded Substrait ticket strings
           begin
             decoded = Base64.decode(String.new(payload))
             Substrait.from_bytes(decoded, @session)
@@ -693,11 +1209,89 @@ module Querious
           end
         end
       end
+
+      # Incrementally streams batches from disk-spilled `SpillFile`s (via
+      # `DiskManager#open_spill_reader`) followed by any remaining in-memory tail
+      # batches, releasing the reader refcount on `#close`.
+      private class SpilledShufflePartitionStream < RecordBatchStream
+        getter schema : Columnar::Schema
+
+        @spills : Array(SpillFile)
+        @spill_idx = 0
+        @reader : SpillReader? = nil
+        @tail_batches : Array(Columnar::RecordBatch)
+        @tail_idx = 0
+        @disk : DiskManager
+        @pool : Columnar::MemoryPool
+        @stage : ShuffleStage
+        @wm_sent = false
+        @closed = false
+
+        def initialize(
+          @schema : Columnar::Schema,
+          @spills : Array(SpillFile),
+          @tail_batches : Array(Columnar::RecordBatch),
+          @disk : DiskManager,
+          @pool : Columnar::MemoryPool,
+          @stage : ShuffleStage,
+        )
+        end
+
+        def next_message : StreamMessage
+          return EndOfStream.new if @closed
+
+          # 1. Stream spilled batches one at a time from disk
+          loop do
+            if r = @reader
+              if batch = r.next_batch
+                return batch
+              end
+              r.close
+              @reader = nil
+            end
+
+            if @spill_idx < @spills.size
+              sf = @spills[@spill_idx]
+              @spill_idx += 1
+              @reader = @disk.open_spill_reader(sf, @schema, @pool)
+              next
+            end
+            break
+          end
+
+          # 2. Emit any remaining in-memory tail batches
+          if @tail_idx < @tail_batches.size
+            batch = @tail_batches[@tail_idx]
+            @tail_idx += 1
+            return batch
+          end
+
+          unless @wm_sent
+            @wm_sent = true
+            return Watermark::MAX
+          end
+
+          close
+          EndOfStream.new
+        end
+
+        def close : Nil
+          return if @closed
+          @closed = true
+          @reader.try(&.close)
+          @reader = nil
+          while @tail_idx < @tail_batches.size
+            @tail_batches[@tail_idx].release
+            @tail_idx += 1
+          end
+          @stage.release_reader
+        end
+      end
     end
 
     # Self-contained distributed worker node hosting a `FlightWorkerService`
     # over an Arrow Flight HTTP/2 gRPC `FlightServer`, with a background
-    # shuffle-stage TTL reaper fiber.
+    # shuffle-stage TTL reaper fiber and optional disk-backed shuffle spilling.
     class FlightWorkerNode
       getter worker_id : String
       getter session : Session
@@ -722,9 +1316,18 @@ module Querious
         tls_context : OpenSSL::SSL::Context::Server? = nil,
         auth_handler : Proc(Hash(String, String), Bool)? = nil,
         auth_context_handler : Proc(Hash(String, String), Flight::AuthContext?)? = nil,
+        disk_manager : DiskManager? = nil,
+        shuffle_memory_budget : Int64? = nil,
       )
         ctx = exec_ctx || @session.runtime_env.execution_context
-        @service = FlightWorkerService.new(@session, @worker_id, "grpc://#{host}:#{port}", stage_ttl: stage_ttl)
+        @service = FlightWorkerService.new(
+          @session,
+          @worker_id,
+          "grpc://#{host}:#{port}",
+          stage_ttl: stage_ttl,
+          disk_manager: disk_manager,
+          shuffle_memory_budget: shuffle_memory_budget,
+        )
         @server = Flight::FlightServer.new(
           @service,
           host: host,
@@ -970,6 +1573,350 @@ module Querious
       end
     end
 
+    # Streaming K-Way Merge-Sort physical operator used by `DistributedStageKind::GlobalSort`.
+    #
+    # Merges `K` pre-sorted input streams (one per remote worker executing a local
+    # `SortExec`) in $O(N \log K)$ using a binary min-heap without re-sorting from
+    # scratch, emitting dense batches of `output_batch_size` rows and releasing
+    # all off-GC buffers deterministically.
+    class KWayMergeSortExec < ExecutionPlan
+      getter inputs : Array(ExecutionPlan)
+      getter exprs : Array(Physical::PhysicalSortExpr)
+      getter schema : Columnar::Schema
+      getter output_batch_size : Int32
+
+      def initialize(
+        @inputs : Array(ExecutionPlan),
+        @exprs : Array(Physical::PhysicalSortExpr),
+        @schema : Columnar::Schema,
+        @output_batch_size : Int32 = 8_192,
+      )
+      end
+
+      def boundedness : Boundedness
+        Boundedness::Bounded
+      end
+
+      def output_partitioning : Partitioning
+        Partitioning::Unknown.new(1)
+      end
+
+      def output_ordering : Array(Physical::PhysicalSortExpr)?
+        @exprs
+      end
+
+      def children : Array(ExecutionPlan)
+        @inputs
+      end
+
+      def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
+        KWayMergeSortExec.new(children, @exprs, @schema, @output_batch_size)
+      end
+
+      def execute(partition : Int32, context : TaskContext) : RecordBatchStream
+        raise ArgumentError.new("KWayMergeSortExec only has 1 partition, got #{partition}") unless partition == 0
+        return Physical::EmptyExec.new(@schema).execute(0, context) if @inputs.empty?
+        streams = @inputs.map(&.execute(0, context))
+        KWayMergeStream.new(streams, @exprs, @schema, @output_batch_size, context.memory_pool, context.cancellation)
+      end
+
+      def describe(io : IO, indent : Int32 = 0) : Nil
+        write_line(io, indent, "KWayMergeSortExec: inputs=#{@inputs.size} exprs=[#{@exprs.map(&.to_s).join(", ")}]")
+        @inputs.each { |c| c.describe(io, indent + 1) }
+      end
+
+      private class StreamCursor
+        getter stream : RecordBatchStream
+        property batch : Columnar::RecordBatch? = nil
+        property key_cols : Array(Columnar::ColumnArray) = [] of Columnar::ColumnArray
+        property pos : Int32 = 0
+        property exhausted : Bool = false
+
+        def initialize(@stream : RecordBatchStream)
+        end
+
+        def load_next!(exprs : Array(Physical::PhysicalSortExpr), pool : Columnar::MemoryPool) : Bool
+          release_current
+          loop do
+            msg = @stream.next_message
+            case msg
+            when EndOfStream
+              @exhausted = true
+              return false
+            when Watermark
+              next
+            when Columnar::RecordBatch
+              if msg.empty?
+                msg.release
+                next
+              end
+              dense = msg.filtered? ? Columnar::Kernels.compact(msg, pool) : msg.retain
+              msg.release
+              keys = Array(Columnar::ColumnArray).new(exprs.size)
+              begin
+                exprs.each { |se| keys << se.expr.evaluate(dense, pool) }
+              rescue ex
+                keys.each(&.release)
+                dense.release
+                raise ex
+              end
+              @batch = dense
+              @key_cols = keys
+              @pos = 0
+              return true
+            end
+          end
+        end
+
+        def release_current : Nil
+          @key_cols.each(&.release)
+          @key_cols.clear
+          @batch.try(&.release)
+          @batch = nil
+          @pos = 0
+        end
+
+        def close : Nil
+          release_current
+          @stream.close
+        end
+      end
+
+      private class KWayMergeStream < RecordBatchStream
+        getter schema : Columnar::Schema
+
+        @cursors : Array(StreamCursor)
+        @exprs : Array(Physical::PhysicalSortExpr)
+        @output_batch_size : Int32
+        @pool : Columnar::MemoryPool
+        @cancellation : CancellationToken
+        @heap = [] of Int32
+        @initialized = false
+        @wm_sent = false
+        @closed = false
+
+        def initialize(
+          streams : Array(RecordBatchStream),
+          @exprs : Array(Physical::PhysicalSortExpr),
+          @schema : Columnar::Schema,
+          @output_batch_size : Int32,
+          @pool : Columnar::MemoryPool,
+          @cancellation : CancellationToken,
+        )
+          @cursors = streams.map { |s| StreamCursor.new(s) }
+        end
+
+        def next_message : StreamMessage
+          return EndOfStream.new if @closed
+          @cancellation.check!
+
+          unless @initialized
+            @initialized = true
+            @cursors.each_with_index do |c, idx|
+              if c.load_next!(@exprs, @pool)
+                heap_push(idx)
+              end
+            end
+          end
+
+          if @heap.empty?
+            unless @wm_sent
+              @wm_sent = true
+              return Watermark::MAX
+            end
+            close
+            return EndOfStream.new
+          end
+
+          # Emit a dense merged batch of up to @output_batch_size rows by
+          # grouping contiguous runs from the winning cursor into sliced
+          # RecordBatch chunks and concatenating them.
+          chunks = [] of Columnar::RecordBatch
+          rows_collected = 0
+          begin
+            while rows_collected < @output_batch_size && !@heap.empty?
+              @cancellation.check!
+              best_idx = heap_pop
+              c = @cursors[best_idx]
+              b = c.batch.not_nil!
+
+              # Take a single row (or contiguous run while still <= new heap top)
+              run_start = c.pos
+              c.pos += 1
+              rows_collected += 1
+
+              while rows_collected < @output_batch_size && c.pos < b.row_count &&
+                    (@heap.empty? || compare_cursors(best_idx, @heap[0]) <= 0)
+                c.pos += 1
+                rows_collected += 1
+              end
+
+              run_len = c.pos - run_start
+              sel_indices = Array(UInt32).new(run_len) { |k| (run_start + k).to_u32 }
+              sel = Columnar::SelectionVector.from_indices(sel_indices, pool: @pool)
+              begin
+                cols = Array(Columnar::ColumnArray).new(b.column_count)
+                begin
+                  b.columns.each { |col| cols << Columnar::Kernels.take(col, sel, @pool) }
+                  chunks << Columnar::RecordBatch.new(@schema, cols, run_len)
+                rescue ex
+                  cols.each(&.release)
+                  raise ex
+                end
+              ensure
+                sel.release
+              end
+
+              if c.pos < b.row_count
+                heap_push(best_idx)
+              elsif c.load_next!(@exprs, @pool)
+                heap_push(best_idx)
+              end
+            end
+
+            if chunks.size == 1
+              out = chunks[0]
+              chunks.clear
+              out.as(StreamMessage)
+            else
+              merged = Columnar::Kernels.concat_batches(chunks, @schema, @pool)
+              chunks.each(&.release)
+              chunks.clear
+              merged.as(StreamMessage)
+            end
+          rescue ex
+            chunks.each(&.release)
+            raise ex
+          end
+        end
+
+        def close : Nil
+          return if @closed
+          @closed = true
+          @cursors.each(&.close)
+          @heap.clear
+        end
+
+        private def heap_push(cursor_idx : Int32) : Nil
+          @heap << cursor_idx
+          i = @heap.size - 1
+          while i > 0
+            parent = (i - 1) >> 1
+            break if compare_cursors(@heap[parent], @heap[i]) <= 0
+            @heap[parent], @heap[i] = @heap[i], @heap[parent]
+            i = parent
+          end
+        end
+
+        private def heap_pop : Int32
+          top = @heap[0]
+          last = @heap.pop
+          unless @heap.empty?
+            @heap[0] = last
+            i = 0
+            n = @heap.size
+            loop do
+              left = (i << 1) + 1
+              right = left + 1
+              smallest = i
+              if left < n && compare_cursors(@heap[left], @heap[smallest]) < 0
+                smallest = left
+              end
+              if right < n && compare_cursors(@heap[right], @heap[smallest]) < 0
+                smallest = right
+              end
+              break if smallest == i
+              @heap[i], @heap[smallest] = @heap[smallest], @heap[i]
+              i = smallest
+            end
+          end
+          top
+        end
+
+        private def compare_cursors(a_idx : Int32, b_idx : Int32) : Int32
+          ca = @cursors[a_idx]
+          cb = @cursors[b_idx]
+          ra = ca.pos
+          rb = cb.pos
+
+          @exprs.each_with_index do |se, k|
+            col_a = ca.key_cols[k]
+            col_b = cb.key_cols[k]
+            na = col_a.null?(ra)
+            nb = col_b.null?(rb)
+            if na && nb
+              next
+            elsif na
+              return se.nulls_first? ? -1 : 1
+            elsif nb
+              return se.nulls_first? ? 1 : -1
+            end
+
+            cmp = compare_non_null(col_a, ra, col_b, rb)
+            if cmp != 0
+              return se.asc? ? cmp : -cmp
+            end
+          end
+          0
+        end
+
+        private def compare_non_null(
+          ca : Columnar::ColumnArray,
+          ra : Int32,
+          cb : Columnar::ColumnArray,
+          rb : Int32,
+        ) : Int32
+          if ca.is_a?(Columnar::ConstantArray)
+            ca = ca.value
+            ra = 0
+          end
+          if cb.is_a?(Columnar::ConstantArray)
+            cb = cb.value
+            rb = 0
+          end
+          case ca
+          when Columnar::Int64Array
+            ca.raw_value(ra) <=> cb.as(Columnar::Int64Array).raw_value(rb)
+          when Columnar::Int32Array
+            ca.raw_value(ra) <=> cb.as(Columnar::Int32Array).raw_value(rb)
+          when Columnar::Int16Array
+            ca.raw_value(ra) <=> cb.as(Columnar::Int16Array).raw_value(rb)
+          when Columnar::Int8Array
+            ca.raw_value(ra) <=> cb.as(Columnar::Int8Array).raw_value(rb)
+          when Columnar::UInt64Array
+            ca.raw_value(ra) <=> cb.as(Columnar::UInt64Array).raw_value(rb)
+          when Columnar::UInt32Array
+            ca.raw_value(ra) <=> cb.as(Columnar::UInt32Array).raw_value(rb)
+          when Columnar::UInt16Array
+            ca.raw_value(ra) <=> cb.as(Columnar::UInt16Array).raw_value(rb)
+          when Columnar::UInt8Array
+            ca.raw_value(ra) <=> cb.as(Columnar::UInt8Array).raw_value(rb)
+          when Columnar::Float64Array
+            va = ca.raw_value(ra)
+            vb = cb.as(Columnar::Float64Array).raw_value(rb)
+            va.nan? ? (vb.nan? ? 0 : 1) : (vb.nan? ? -1 : (va <=> vb || 0))
+          when Columnar::Float32Array
+            va = ca.raw_value(ra)
+            vb = cb.as(Columnar::Float32Array).raw_value(rb)
+            va.nan? ? (vb.nan? ? 0 : 1) : (vb.nan? ? -1 : (va <=> vb || 0))
+          when Columnar::Utf8ViewArray
+            ba = ca.raw_bytes(ra)
+            bb = cb.as(Columnar::Utf8ViewArray).raw_bytes(rb)
+            min_len = Math.min(ba.size, bb.size)
+            min_len.times do |i|
+              diff = ba[i].to_i32 - bb[i].to_i32
+              return diff if diff != 0
+            end
+            ba.size <=> bb.size
+          when Columnar::BooleanArray
+            (ca.raw_value(ra) ? 1 : 0) <=> (cb.as(Columnar::BooleanArray).raw_value(rb) ? 1 : 0)
+          else
+            raise UnsupportedError.new("KWayMergeSortExec unsupported sort key column #{ca.class}")
+          end
+        end
+      end
+    end
+
     # Adapter exposing a distributed `FlightExchangeExec` as a `TableProvider`
     # so coordinator-side SQL plans (`merge_sql`) stream directly from remote
     # Flight workers into local `HashAggregateExec` / `SortExec` / `LimitExec`.
@@ -1014,8 +1961,9 @@ module Querious
 
     # Multi-stage distributed query coordinator integrated with `querious-cluster`
     # (`NodeRole::Ingester` hot fan-out + `NodeRole::QueryWorker` cold/reduce routing),
-    # pooled `FlightClientPool`, automatic `DistributedPlanner`, worker-to-worker
-    # hash shuffle, per-leg retry/timeout, and partial-failure warning metadata.
+    # pooled `FlightClientPool`, automatic `DistributedPlanner`, sharded cold splits,
+    # worker-to-worker hash shuffle (for aggregates, joins, and windows), streaming
+    # k-way merge-sort, per-leg retry/timeout, and partial-failure warning metadata.
     class DistributedCoordinator
       getter endpoints : Array(WorkerEndpoint)
       getter cold_endpoints : Array(WorkerEndpoint)
@@ -1118,6 +2066,17 @@ module Querious
         @reduce_endpoints << endpoint
       end
 
+      # Deterministically shards `cold_files` across `workers` (defaulting to
+      # `query_workers`) so each `QueryWorker` scans a disjoint subset with zero
+      # duplicate cold reads.
+      def assign_cold_splits(
+        cold_files : Array(String),
+        workers : Array(WorkerEndpoint) = query_workers,
+        strategy : SplitAssignmentStrategy = SplitAssignmentStrategy::ConsistentHash,
+      ) : Hash(WorkerEndpoint, Array(String))
+        Distributed.assign_cold_splits(cold_files, workers, strategy: strategy)
+      end
+
       # Returns currently active hot scan workers (live `NodeRole::Ingester` peers
       # when cluster-backed, plus static `@endpoints`).
       def hot_workers : Array(WorkerEndpoint)
@@ -1172,19 +2131,18 @@ module Querious
       end
 
       # Automatically plans and executes ANY SQL string or `LogicalPlan` as a
-      # multi-stage distributed query:
-      #
-      # - Pushes filters, time-range/tenant predicates, and column projections
-      #   down to leaf workers (never running `SELECT *`).
-      # - Splits Aggregates into Stage 1 Partial Aggregate -> Stage 2 Final Merge
-      #   Aggregate (either on coordinator or across hash-shuffled `reduce_workers`).
-      # - Splits Sort+Limit (Top-N) into Stage 1 Local Top-N -> Stage 2 Global Merge-Sort + Limit.
-      # - Splits Distinct into Stage 1 Local Distinct -> Stage 2 Global Distinct.
-      # - Supports cluster-aware Hot/Cold routing (`include_cold: true` scans cold
-      #   storage once on a `QueryWorker` or sharded across `cold_worker_count`
-      #   `QueryWorker`s while fanning out hot scans only to live `Ingester`s!).
-      # - Returns `DistributedQueryResult` with clean partial-failure `warnings`
-      #   when `allow_partial_results: true`.
+      # multi-stage distributed query supporting:
+      # - `PartialFinalAggregate` (2-stage or 3-stage worker-to-worker hash shuffle)
+      # - `TopN` (local Top-N -> global merge-sort + limit)
+      # - `BroadcastHashJoin` (broadcasts small right side to workers scanning left)
+      # - `PartitionedHashJoin` (hash-shuffles both sides on join keys to reducers)
+      # - `GlobalSort` (local sort on workers -> streaming k-way merge-sort)
+      # - `GlobalLimit` (local `LIMIT skip+fetch` -> global `OFFSET/LIMIT`)
+      # - `DistributedWindow` (hash-partitioned on `PARTITION BY` or minimal gather)
+      # - `DistributedSetOp` (`UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT`)
+      # - `Distinct` (local distinct -> global distinct)
+      # - `ScanOnly` (pushed filters + projections)
+      # - Sharded cold file splits via `cold_files` (zero duplicate cold scanning!)
       def execute_distributed_query(
         query : String | LogicalPlan | LogicalPlanBuilder,
         pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
@@ -1192,12 +2150,19 @@ module Querious
         use_hash_shuffle : Bool = false,
         reduce_workers : Array(WorkerEndpoint)? = nil,
         include_cold : Bool = false,
-        cold_worker_count : Int32 = 1,
+        cold_worker_count : Int32? = nil,
         allow_partial_results : Bool = @allow_partial_results,
         tenant_id : String? = nil,
         headers : Hash(String, String)? = nil,
+        cold_files : Array(String)? = nil,
+        split_strategy : SplitAssignmentStrategy = SplitAssignmentStrategy::ConsistentHash,
       ) : DistributedQueryResult
-        target_workers = select_scan_workers(include_cold: include_cold, cold_worker_count: cold_worker_count)
+        target_workers, worker_splits = select_scan_workers_and_splits(
+          include_cold: include_cold,
+          cold_worker_count: cold_worker_count,
+          cold_files: cold_files,
+          split_strategy: split_strategy,
+        )
         raise Error.new("DistributedCoordinator has no available worker endpoints") if target_workers.empty?
 
         leg_headers = build_headers(tenant_id: tenant_id, headers: headers)
@@ -1216,35 +2181,126 @@ module Querious
         warnings = [] of DistributedWarning
         warnings_mutex = Mutex.new
 
-        case dist_plan.stage_kind
-        when DistributedStageKind::PartialFinalAggregate
-          agg = dist_plan.aggregate_node.not_nil!
-          reducers = resolve_reduce_workers(use_hash_shuffle, reduce_workers, agg)
-          batches = execute_partial_final_aggregate(
-            dist_plan,
-            agg,
+        batches = execute_distributed_plan(
+          dist_plan,
+          target_workers,
+          worker_splits,
+          pool,
+          use_hash_shuffle,
+          reduce_workers,
+          leg_headers,
+          allow_partial_results,
+          warnings,
+          warnings_mutex,
+        )
+
+        DistributedQueryResult.new(dist_plan.output_schema, batches, warnings, dist_plan)
+      end
+
+      # Executes ONLY the Stage-1 `PartialAggregate` across workers for a
+      # `PartialFinalAggregate` query and returns `{partial_schema, partial_batches, warnings}`.
+      # Used by `QueryFrontend` to cache mergeable partial-aggregate sub-windows!
+      def execute_partial_stage(
+        dist_plan : DistributedPlan,
+        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        include_cold : Bool = false,
+        cold_worker_count : Int32? = nil,
+        allow_partial_results : Bool = @allow_partial_results,
+        tenant_id : String? = nil,
+        headers : Hash(String, String)? = nil,
+        cold_files : Array(String)? = nil,
+        split_strategy : SplitAssignmentStrategy = SplitAssignmentStrategy::ConsistentHash,
+      ) : {Columnar::Schema, Array(Columnar::RecordBatch), Array(DistributedWarning)}
+        target_workers, worker_splits = select_scan_workers_and_splits(
+          include_cold: include_cold,
+          cold_worker_count: cold_worker_count,
+          cold_files: cold_files,
+          split_strategy: split_strategy,
+        )
+        raise Error.new("DistributedCoordinator has no available worker endpoints") if target_workers.empty?
+        leg_headers = build_headers(tenant_id: tenant_id, headers: headers)
+        warnings = [] of DistributedWarning
+        warnings_mutex = Mutex.new
+
+        stage1_id = next_stage_id
+        sub_bytes = Substrait.to_bytes(dist_plan.worker_plan)
+        req1 = StageRequest.new(
+          stage_id: stage1_id,
+          substrait_bytes: sub_bytes,
+          num_partitions: 1,
+          stage_mode: StageMode::PartialAggregate,
+        )
+
+        begin
+          partial_schema, healthy = dispatch_stage(
+            req1,
             target_workers,
-            reducers,
-            pool,
             leg_headers,
-            allow_partial_results,
-            warnings,
-            warnings_mutex,
+            allow_partial: allow_partial_results,
+            warnings: warnings,
+            warnings_mutex: warnings_mutex,
+            worker_splits: worker_splits,
           )
-          DistributedQueryResult.new(dist_plan.output_schema, batches, warnings, dist_plan)
-        else
-          # TopN, Distinct, or ScanOnly: push worker_plan via Substrait -> Exchange -> Coordinator post-plan
-          batches = execute_substrait_stage_and_merge(
-            dist_plan,
-            target_workers,
-            pool,
-            leg_headers,
-            allow_partial_results,
-            warnings,
-            warnings_mutex,
+          if healthy.empty?
+            return {partial_schema, [] of Columnar::RecordBatch, warnings}
+          end
+          s1_sources = healthy.map { |ep| {ep, Flight::Ticket.new("shuffle:#{stage1_id}:0")} }
+          exchange = FlightExchangeExec.new(
+            partial_schema,
+            s1_sources,
+            client_pool: @client_pool,
+            headers: leg_headers,
+            max_retries: @max_retries,
+            allow_partial_results: allow_partial_results,
+            warnings: warnings,
+            warnings_mutex: warnings_mutex,
           )
-          DistributedQueryResult.new(dist_plan.output_schema, batches, warnings, dist_plan)
+          batches = collect_exchange(exchange, pool)
+          {partial_schema, batches, warnings}
+        ensure
+          clear_stage_on_workers(stage1_id, target_workers, leg_headers)
         end
+      end
+
+      # Executes ONLY `dist_plan.worker_plan` across workers via `FlightExchangeExec`
+      # and returns `{worker_schema, worker_batches, warnings}`. Used by `QueryFrontend`
+      # to cache mergeable per-bucket outputs for `TopN`, `GlobalSort`, `GlobalLimit`,
+      # and `Distinct` before running the global coordinator post-plan.
+      def execute_worker_stage(
+        dist_plan : DistributedPlan,
+        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        include_cold : Bool = false,
+        cold_worker_count : Int32? = nil,
+        allow_partial_results : Bool = @allow_partial_results,
+        tenant_id : String? = nil,
+        headers : Hash(String, String)? = nil,
+        cold_files : Array(String)? = nil,
+        split_strategy : SplitAssignmentStrategy = SplitAssignmentStrategy::ConsistentHash,
+      ) : {Columnar::Schema, Array(Columnar::RecordBatch), Array(DistributedWarning)}
+        target_workers, worker_splits = select_scan_workers_and_splits(
+          include_cold: include_cold,
+          cold_worker_count: cold_worker_count,
+          cold_files: cold_files,
+          split_strategy: split_strategy,
+        )
+        raise Error.new("DistributedCoordinator has no available worker endpoints") if target_workers.empty?
+        leg_headers = build_headers(tenant_id: tenant_id, headers: headers)
+        warnings = [] of DistributedWarning
+        warnings_mutex = Mutex.new
+
+        sources = build_worker_substrait_sources(dist_plan.worker_plan, target_workers, worker_splits)
+        exchange = FlightExchangeExec.new(
+          dist_plan.worker_plan.schema,
+          sources,
+          client_pool: @client_pool,
+          headers: leg_headers,
+          max_retries: @max_retries,
+          allow_partial_results: allow_partial_results,
+          warnings: warnings,
+          warnings_mutex: warnings_mutex,
+        )
+        batches = collect_exchange(exchange, pool)
+        {dist_plan.worker_plan.schema, batches, warnings}
       end
 
       # Fans out a SQL query across all registered workers in parallel via
@@ -1268,12 +2324,7 @@ module Querious
         collect_exchange(exchange, pool)
       end
 
-      # Executes a 2-stage distributed aggregation:
-      # 1. Pushes `worker_sql` concurrently to every worker via `DoAction("execute_stage")`.
-      # 2. Streams partial shuffle results in parallel over Arrow Flight via
-      #    `FlightExchangeExec` directly into a coordinator `Session` table `temp_table`.
-      # 3. Executes `merge_sql` locally on the coordinator to produce the global result.
-      # 4. Deterministically clears worker shuffle buffers via `DoAction("clear_stage")`.
+      # Executes a 2-stage distributed aggregation with explicit `worker_sql` and `merge_sql`.
       def execute_distributed_aggregate(
         worker_sql : String,
         merge_sql : String,
@@ -1372,26 +2423,146 @@ module Querious
         end
       end
 
-      private def select_scan_workers(include_cold : Bool, cold_worker_count : Int32) : Array(WorkerEndpoint)
-        hot = hot_workers
-        return hot unless include_cold
+      private def execute_distributed_plan(
+        dist_plan : DistributedPlan,
+        target_workers : Array(WorkerEndpoint),
+        worker_splits : Hash(WorkerEndpoint, Array(String))?,
+        pool : Columnar::MemoryPool,
+        use_hash_shuffle : Bool,
+        reduce_workers : Array(WorkerEndpoint)?,
+        leg_headers : Hash(String, String),
+        allow_partial_results : Bool,
+        warnings : Array(DistributedWarning),
+        warnings_mutex : Mutex,
+      ) : Array(Columnar::RecordBatch)
+        case dist_plan.stage_kind
+        when DistributedStageKind::PartialFinalAggregate
+          agg = dist_plan.aggregate_node.not_nil!
+          reducers = resolve_reduce_workers(use_hash_shuffle, reduce_workers, agg)
+          execute_partial_final_aggregate(
+            dist_plan,
+            agg,
+            target_workers,
+            worker_splits,
+            reducers,
+            pool,
+            leg_headers,
+            allow_partial_results,
+            warnings,
+            warnings_mutex,
+          )
+        when DistributedStageKind::BroadcastHashJoin
+          execute_broadcast_hash_join(
+            dist_plan,
+            target_workers,
+            worker_splits,
+            pool,
+            leg_headers,
+            allow_partial_results,
+            warnings,
+            warnings_mutex,
+          )
+        when DistributedStageKind::PartitionedHashJoin
+          execute_partitioned_hash_join(
+            dist_plan,
+            target_workers,
+            worker_splits,
+            reduce_workers,
+            pool,
+            leg_headers,
+            allow_partial_results,
+            warnings,
+            warnings_mutex,
+          )
+        when DistributedStageKind::GlobalSort
+          execute_global_sort(
+            dist_plan,
+            target_workers,
+            worker_splits,
+            pool,
+            leg_headers,
+            allow_partial_results,
+            warnings,
+            warnings_mutex,
+          )
+        when DistributedStageKind::DistributedWindow
+          execute_distributed_window(
+            dist_plan,
+            target_workers,
+            worker_splits,
+            use_hash_shuffle,
+            reduce_workers,
+            pool,
+            leg_headers,
+            allow_partial_results,
+            warnings,
+            warnings_mutex,
+          )
+        when DistributedStageKind::DistributedSetOp
+          execute_distributed_set_op(
+            dist_plan,
+            target_workers,
+            worker_splits,
+            use_hash_shuffle,
+            reduce_workers,
+            pool,
+            leg_headers,
+            allow_partial_results,
+            warnings,
+            warnings_mutex,
+          )
+        else
+          # TopN, Distinct, GlobalLimit, or ScanOnly
+          execute_substrait_stage_and_merge(
+            dist_plan,
+            target_workers,
+            worker_splits,
+            pool,
+            leg_headers,
+            allow_partial_results,
+            warnings,
+            warnings_mutex,
+          )
+        end
+      end
 
-        cold_candidates = if m = @membership
-                            # Prefer dedicated QueryWorkers (not already in hot Ingesters) for cold scan;
-                            # fall back to any QueryWorker if all nodes have NodeRole::All.
+      private def select_scan_workers_and_splits(
+        include_cold : Bool,
+        cold_worker_count : Int32?,
+        cold_files : Array(String)?,
+        split_strategy : SplitAssignmentStrategy,
+      ) : {Array(WorkerEndpoint), Hash(WorkerEndpoint, Array(String))?}
+        hot = hot_workers
+        if !include_cold && cold_files.nil?
+          return {hot, nil}
+        end
+
+        cold_candidates = if @membership
                             qws = query_workers
                             dedicated = qws.reject { |qw| hot.any? { |h| h.worker_id == qw.worker_id } }
                             dedicated.empty? ? qws : dedicated
                           else
-                            @cold_endpoints
+                            @cold_endpoints.empty? ? query_workers : @cold_endpoints
                           end
 
-        chosen_cold = cold_candidates.first(Math.max(1, cold_worker_count))
+        if files = cold_files
+          max_cw = cold_worker_count ? Math.max(1, cold_worker_count) : Math.max(1, cold_candidates.size)
+          chosen_cold = cold_candidates.first(max_cw)
+          splits = Distributed.assign_cold_splits(files, chosen_cold, strategy: split_strategy)
+          combined = include_cold ? hot.dup : [] of WorkerEndpoint
+          splits.each do |cw, assigned|
+            next if assigned.empty?
+            combined << cw unless combined.any? { |e| e.worker_id == cw.worker_id }
+          end
+          return {combined, splits}
+        end
+
+        chosen_cold = cold_candidates.first(Math.max(1, cold_worker_count || 1))
         combined = hot.dup
         chosen_cold.each do |cw|
           combined << cw unless combined.any? { |e| e.worker_id == cw.worker_id }
         end
-        combined
+        {combined, nil}
       end
 
       private def resolve_reduce_workers(
@@ -1401,6 +2572,10 @@ module Querious
       ) : Array(WorkerEndpoint)?
         return nil unless use_hash_shuffle
         return nil if agg.group_exprs.empty?
+        resolve_shuffle_reducers(explicit)
+      end
+
+      private def resolve_shuffle_reducers(explicit : Array(WorkerEndpoint)?) : Array(WorkerEndpoint)?
         if exp = explicit
           return exp.empty? ? nil : exp
         end
@@ -1415,6 +2590,7 @@ module Querious
         dist_plan : DistributedPlan,
         agg : Plan::Aggregate,
         workers : Array(WorkerEndpoint),
+        worker_splits : Hash(WorkerEndpoint, Array(String))?,
         reducers : Array(WorkerEndpoint)?,
         pool : Columnar::MemoryPool,
         headers : Hash(String, String),
@@ -1444,18 +2620,15 @@ module Querious
             allow_partial: allow_partial,
             warnings: warnings,
             warnings_mutex: warnings_mutex,
+            worker_splits: worker_splits,
           )
 
           if healthy_s1.empty?
-            # All workers failed under allow_partial_results -> return empty final aggregate result
             empty_exec = Physical::EmptyExec.new(agg.schema)
             return run_coordinator_post_plan(dist_plan, empty_exec, pool)
           end
 
           stage_output_exec : ExecutionPlan = if red = reducers
-            # 3-stage Worker-to-Worker Hash Shuffle:
-            # Each reduce worker r pulls shuffle partition r from ALL healthy Stage 1 workers
-            # and executes HashAggregateExec(mode: Final) locally!
             s2_id = next_stage_id
             stage2_id = s2_id
             partial_sch_bytes = Flight::WireCodec.encode_schema(partial_schema)
@@ -1487,28 +2660,7 @@ module Querious
               end
             end
 
-            healthy_s2 = [] of WorkerEndpoint
-            first_s2_err : Exception? = nil
-            red.size.times do
-              ep, ex = s2_done.receive
-              if ex
-                if allow_partial
-                  warnings_mutex.synchronize do
-                    warnings << DistributedWarning.new(
-                      "reducer_unavailable",
-                      "Reduce worker #{ep.worker_id} failed: #{ex.message || ex.class.name}",
-                      worker_id: ep.worker_id,
-                    )
-                  end
-                else
-                  first_s2_err ||= ex
-                end
-              else
-                healthy_s2 << ep
-              end
-            end
-            raise first_s2_err if first_s2_err
-
+            healthy_s2 = collect_reducer_results(s2_done, red.size, allow_partial, warnings, warnings_mutex)
             s2_sources = healthy_s2.map { |ep| {ep, Flight::Ticket.new("shuffle:#{s2_id}:0")} }
             FlightExchangeExec.new(
               agg.schema,
@@ -1521,7 +2673,6 @@ module Querious
               warnings_mutex: warnings_mutex,
             )
           else
-            # 2-stage Coordinator Final Merge Aggregate
             s1_sources = healthy_s1.map { |ep| {ep, Flight::Ticket.new("shuffle:#{stage1_id}:0")} }
             exchange = FlightExchangeExec.new(
               partial_schema,
@@ -1545,20 +2696,564 @@ module Querious
         end
       end
 
-      private def execute_substrait_stage_and_merge(
+      # Executes a Broadcast Hash Join (or Broadcast Cross Join):
+      # 1. Gathers the small right-side batches from workers.
+      # 2. Broadcasts them via `DoPut` to `__broadcast_<stage_id>` on every scan worker.
+      # 3. Rewrites the join's right input to `__broadcast_<stage_id>` and ships
+      #    the join plan via Substrait to all workers scanning the large left side.
+      # 4. Pulls joined batches via `FlightExchangeExec` and runs coordinator post-plan.
+      # 5. Deterministically clears `__broadcast_<stage_id>` on all workers.
+      private def execute_broadcast_hash_join(
         dist_plan : DistributedPlan,
         workers : Array(WorkerEndpoint),
+        worker_splits : Hash(WorkerEndpoint, Array(String))?,
         pool : Columnar::MemoryPool,
         headers : Hash(String, String),
         allow_partial : Bool,
         warnings : Array(DistributedWarning),
         warnings_mutex : Mutex,
       ) : Array(Columnar::RecordBatch)
-        ticket = make_substrait_ticket(dist_plan.worker_plan)
-        exchange = FlightExchangeExec.for_ticket(
-          dist_plan.worker_plan.schema,
+        right_plan = dist_plan.right_plan.not_nil!
+        left_plan = dist_plan.left_plan.not_nil!
+        bcast_name = "#{FlightWorkerService::BROADCAST_PREFIX}#{next_stage_id}"
+
+        # 1. Gather small right-side relation
+        right_sub_plan = @planner.plan(right_plan)
+        right_batches = execute_distributed_plan(
+          right_sub_plan,
           workers,
-          ticket,
+          worker_splits,
+          pool,
+          false,
+          nil,
+          headers,
+          allow_partial,
+          warnings,
+          warnings_mutex,
+        )
+
+        begin
+          # 2. Broadcast small right table to every scan worker in parallel via DoPut
+          put_done = Channel({WorkerEndpoint, Exception?}).new(workers.size)
+          workers.each do |ep|
+            retained_for_ep = right_batches.map(&.retain)
+            @execution_context.spawn do
+              err : Exception? = nil
+              begin
+                src = Physical::MemorySourceExec.new(right_plan.schema, retained_for_ep)
+                ctx = TaskContext.new(RuntimeEnv.new(memory_pool: pool, execution_context: @execution_context))
+                stream = src.execute(0, ctx)
+                @client_pool.with_client(ep.host, ep.port) do |client|
+                  client.do_put(
+                    Flight::FlightDescriptor.for_path([bcast_name]),
+                    stream,
+                    pool,
+                    headers: headers,
+                  )
+                end
+              rescue ex
+                err = ex
+              ensure
+                retained_for_ep.each(&.release)
+              end
+              put_done.send({ep, err})
+            end
+          end
+
+          healthy_workers = [] of WorkerEndpoint
+          first_put_err : Exception? = nil
+          workers.size.times do
+            ep, ex = put_done.receive
+            if ex
+              if allow_partial
+                warnings_mutex.synchronize do
+                  warnings << DistributedWarning.new(
+                    "worker_unavailable",
+                    "Broadcast DoPut to #{ep.worker_id} failed: #{ex.message || ex.class.name}",
+                    worker_id: ep.worker_id,
+                  )
+                end
+              else
+                first_put_err ||= ex
+              end
+            else
+              healthy_workers << ep
+            end
+          end
+          raise first_put_err if first_put_err
+
+          # 3. Rewrite join right side to scan the broadcast table on each worker
+          bcast_scan = Plan::TableScan.new(bcast_name, SchemaOnlyTable.new(right_plan.schema))
+          worker_join : LogicalPlan = if j = dist_plan.join_node
+                                        Plan::Join.new(left_plan, bcast_scan, j.on, j.join_type, j.interval, j.right_suffix)
+                                      else
+                                        cj = dist_plan.cross_join_node.not_nil!
+                                        Plan::CrossJoin.new(left_plan, bcast_scan, cj.right_suffix)
+                                      end
+
+          sources = build_worker_substrait_sources(worker_join, healthy_workers, worker_splits)
+          exchange = FlightExchangeExec.new(
+            worker_join.schema,
+            sources,
+            client_pool: @client_pool,
+            headers: headers,
+            max_retries: @max_retries,
+            allow_partial_results: allow_partial,
+            warnings: warnings,
+            warnings_mutex: warnings_mutex,
+          )
+          run_coordinator_post_plan(dist_plan, exchange, pool)
+        ensure
+          right_batches.each(&.release)
+          clear_broadcast_on_workers(bcast_name, workers, headers)
+        end
+      end
+
+      # Executes a Partitioned Hash Join across reduce workers:
+      # 1. Stage 1A hash-shuffles `left_plan` on `left_hash_key_columns` into `P` partitions.
+      # 2. Stage 1B hash-shuffles `right_plan` on `right_hash_key_columns` into `P` partitions.
+      # 3. Stage 2 dispatches `StageMode::PartitionedJoin` to each reduce worker `r`
+      #    pulling partition `r` from both left & right Stage 1 workers.
+      # 4. Coordinator pulls joined results from all reducers and runs coordinator post-plan.
+      private def execute_partitioned_hash_join(
+        dist_plan : DistributedPlan,
+        workers : Array(WorkerEndpoint),
+        worker_splits : Hash(WorkerEndpoint, Array(String))?,
+        explicit_reducers : Array(WorkerEndpoint)?,
+        pool : Columnar::MemoryPool,
+        headers : Hash(String, String),
+        allow_partial : Bool,
+        warnings : Array(DistributedWarning),
+        warnings_mutex : Mutex,
+      ) : Array(Columnar::RecordBatch)
+        join = dist_plan.join_node.not_nil!
+        left_plan = dist_plan.left_plan.not_nil!
+        right_plan = dist_plan.right_plan.not_nil!
+
+        reducers = resolve_shuffle_reducers(explicit_reducers) || workers
+        num_parts = Math.max(1, reducers.size)
+
+        stage1_left_id = next_stage_id
+        stage1_right_id = next_stage_id
+        stage2_id : String? = nil
+
+        req_left = StageRequest.new(
+          stage_id: stage1_left_id,
+          substrait_bytes: Substrait.to_bytes(left_plan),
+          num_partitions: num_parts,
+          hash_key_columns: dist_plan.left_hash_key_columns,
+          stage_mode: StageMode::Normal,
+        )
+        req_right = StageRequest.new(
+          stage_id: stage1_right_id,
+          substrait_bytes: Substrait.to_bytes(right_plan),
+          num_partitions: num_parts,
+          hash_key_columns: dist_plan.right_hash_key_columns,
+          stage_mode: StageMode::Normal,
+        )
+
+        begin
+          left_schema, healthy_left = dispatch_stage(
+            req_left,
+            workers,
+            headers,
+            allow_partial: allow_partial,
+            warnings: warnings,
+            warnings_mutex: warnings_mutex,
+            worker_splits: worker_splits,
+          )
+          right_schema, healthy_right = dispatch_stage(
+            req_right,
+            workers,
+            headers,
+            allow_partial: allow_partial,
+            warnings: warnings,
+            warnings_mutex: warnings_mutex,
+            worker_splits: worker_splits,
+          )
+
+          if healthy_left.empty? && healthy_right.empty?
+            empty_exec = Physical::EmptyExec.new(join.schema)
+            return run_coordinator_post_plan(dist_plan, empty_exec, pool)
+          end
+
+          s2_id = next_stage_id
+          stage2_id = s2_id
+          join_sub_bytes = Substrait.to_bytes(join)
+          left_sch_bytes = Flight::WireCodec.encode_schema(left_schema)
+          right_sch_bytes = Flight::WireCodec.encode_schema(right_schema)
+
+          s2_done = Channel({WorkerEndpoint, Exception?}).new(reducers.size)
+          reducers.each_with_index do |reducer_ep, part_id|
+            left_up = healthy_left.map do |w_ep|
+              UpstreamShuffleSource.new(w_ep.worker_id, w_ep.host, w_ep.port, "shuffle:#{stage1_left_id}:#{part_id}")
+            end
+            right_up = healthy_right.map do |w_ep|
+              UpstreamShuffleSource.new(w_ep.worker_id, w_ep.host, w_ep.port, "shuffle:#{stage1_right_id}:#{part_id}")
+            end
+
+            req2 = StageRequest.new(
+              stage_id: s2_id,
+              substrait_bytes: join_sub_bytes,
+              num_partitions: 1,
+              stage_mode: StageMode::PartitionedJoin,
+              upstream_sources: left_up,
+              partial_schema_bytes: left_sch_bytes,
+              right_upstream_sources: right_up,
+              right_schema_bytes: right_sch_bytes,
+            )
+            action2 = Flight::Action.new("execute_stage", req2.to_proto)
+
+            @execution_context.spawn do
+              err : Exception? = nil
+              begin
+                execute_action_with_retry(reducer_ep, action2, headers)
+              rescue ex
+                err = ex
+              end
+              s2_done.send({reducer_ep, err})
+            end
+          end
+
+          healthy_s2 = collect_reducer_results(s2_done, reducers.size, allow_partial, warnings, warnings_mutex)
+          s2_sources = healthy_s2.map { |ep| {ep, Flight::Ticket.new("shuffle:#{s2_id}:0")} }
+          exchange = FlightExchangeExec.new(
+            join.schema,
+            s2_sources,
+            client_pool: @client_pool,
+            headers: headers,
+            max_retries: @max_retries,
+            allow_partial_results: allow_partial,
+            warnings: warnings,
+            warnings_mutex: warnings_mutex,
+          )
+          run_coordinator_post_plan(dist_plan, exchange, pool)
+        ensure
+          clear_stage_on_workers(stage1_left_id, workers, headers)
+          clear_stage_on_workers(stage1_right_id, workers, headers)
+          if s2 = stage2_id
+            clear_stage_on_workers(s2, reducers, headers)
+          end
+        end
+      end
+
+      # Executes GlobalSort (`ORDER BY` without `LIMIT`):
+      # 1. Each worker sorts its partition locally.
+      # 2. Coordinator opens one sorted `FlightExchangeExec` per worker and
+      #    performs a streaming k-way merge-sort via `KWayMergeSortExec`.
+      private def execute_global_sort(
+        dist_plan : DistributedPlan,
+        workers : Array(WorkerEndpoint),
+        worker_splits : Hash(WorkerEndpoint, Array(String))?,
+        pool : Columnar::MemoryPool,
+        headers : Hash(String, String),
+        allow_partial : Bool,
+        warnings : Array(DistributedWarning),
+        warnings_mutex : Mutex,
+      ) : Array(Columnar::RecordBatch)
+        sort_node = dist_plan.sort_node.not_nil!
+        sources = build_worker_substrait_sources(dist_plan.worker_plan, workers, worker_splits)
+
+        per_worker_execs = sources.map do |ep, ticket|
+          FlightExchangeExec.new(
+            sort_node.schema,
+            [{ep, ticket}],
+            client_pool: @client_pool,
+            headers: headers,
+            max_retries: @max_retries,
+            allow_partial_results: allow_partial,
+            warnings: warnings,
+            warnings_mutex: warnings_mutex,
+          ).as(ExecutionPlan)
+        end
+
+        phys_sort_exprs = sort_node.exprs.map do |se|
+          Physical::PhysicalSortExpr.new(
+            PhysicalExprCompiler.compile(se.expr, sort_node.schema),
+            asc: se.asc?,
+            nulls_first: se.nulls_first?,
+          )
+        end
+
+        merge_exec = KWayMergeSortExec.new(per_worker_execs, phys_sort_exprs, sort_node.schema)
+        run_coordinator_post_ancestors_plan(dist_plan, merge_exec, pool)
+      end
+
+      # Executes DistributedWindow:
+      # - When `PARTITION BY` keys exist AND reduce workers / hash shuffle is enabled,
+      #   hash-shuffles minimal projected+filtered rows by `PARTITION BY` keys to
+      #   reduce workers executing `StageMode::PartitionedWindow` in parallel!
+      # - Otherwise gathers minimal projected+filtered rows to coordinator for
+      #   exact global `WindowExec`.
+      private def execute_distributed_window(
+        dist_plan : DistributedPlan,
+        workers : Array(WorkerEndpoint),
+        worker_splits : Hash(WorkerEndpoint, Array(String))?,
+        use_hash_shuffle : Bool,
+        explicit_reducers : Array(WorkerEndpoint)?,
+        pool : Columnar::MemoryPool,
+        headers : Hash(String, String),
+        allow_partial : Bool,
+        warnings : Array(DistributedWarning),
+        warnings_mutex : Mutex,
+      ) : Array(Columnar::RecordBatch)
+        win_node = dist_plan.window_node.not_nil!
+        reducers = if !dist_plan.hash_key_columns.empty? && (use_hash_shuffle || explicit_reducers)
+                     resolve_shuffle_reducers(explicit_reducers)
+                   else
+                     nil
+                   end
+
+        if red = reducers
+          stage1_id = next_stage_id
+          stage2_id : String? = nil
+          req1 = StageRequest.new(
+            stage_id: stage1_id,
+            substrait_bytes: Substrait.to_bytes(win_node.input),
+            num_partitions: red.size,
+            hash_key_columns: dist_plan.hash_key_columns,
+            stage_mode: StageMode::Normal,
+          )
+
+          begin
+            in_schema, healthy_s1 = dispatch_stage(
+              req1,
+              workers,
+              headers,
+              allow_partial: allow_partial,
+              warnings: warnings,
+              warnings_mutex: warnings_mutex,
+              worker_splits: worker_splits,
+            )
+            if healthy_s1.empty?
+              empty_exec = Physical::EmptyExec.new(win_node.schema)
+              return run_coordinator_post_ancestors_plan(dist_plan, empty_exec, pool)
+            end
+
+            s2_id = next_stage_id
+            stage2_id = s2_id
+            win_sub_bytes = Substrait.to_bytes(win_node)
+            in_sch_bytes = Flight::WireCodec.encode_schema(in_schema)
+
+            s2_done = Channel({WorkerEndpoint, Exception?}).new(red.size)
+            red.each_with_index do |reducer_ep, part_id|
+              upstream = healthy_s1.map do |w_ep|
+                UpstreamShuffleSource.new(w_ep.worker_id, w_ep.host, w_ep.port, "shuffle:#{stage1_id}:#{part_id}")
+              end
+              req2 = StageRequest.new(
+                stage_id: s2_id,
+                substrait_bytes: win_sub_bytes,
+                num_partitions: 1,
+                stage_mode: StageMode::PartitionedWindow,
+                upstream_sources: upstream,
+                partial_schema_bytes: in_sch_bytes,
+              )
+              action2 = Flight::Action.new("execute_stage", req2.to_proto)
+              @execution_context.spawn do
+                err : Exception? = nil
+                begin
+                  execute_action_with_retry(reducer_ep, action2, headers)
+                rescue ex
+                  err = ex
+                end
+                s2_done.send({reducer_ep, err})
+              end
+            end
+
+            healthy_s2 = collect_reducer_results(s2_done, red.size, allow_partial, warnings, warnings_mutex)
+            s2_sources = healthy_s2.map { |ep| {ep, Flight::Ticket.new("shuffle:#{s2_id}:0")} }
+            exchange = FlightExchangeExec.new(
+              win_node.schema,
+              s2_sources,
+              client_pool: @client_pool,
+              headers: headers,
+              max_retries: @max_retries,
+              allow_partial_results: allow_partial,
+              warnings: warnings,
+              warnings_mutex: warnings_mutex,
+            )
+            return run_coordinator_post_ancestors_plan(dist_plan, exchange, pool)
+          ensure
+            clear_stage_on_workers(stage1_id, workers, headers)
+            if s2 = stage2_id
+              clear_stage_on_workers(s2, red, headers)
+            end
+          end
+        end
+
+        # Gather minimal projected+filtered columns for global WindowExec on coordinator
+        execute_substrait_stage_and_merge(
+          dist_plan,
+          workers,
+          worker_splits,
+          pool,
+          headers,
+          allow_partial,
+          warnings,
+          warnings_mutex,
+        )
+      end
+
+      # Executes DistributedSetOp (`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`):
+      # Evaluates left and right branches across workers (pushing local `Distinct`
+      # down on distinct set-ops for reduced network shuffle) and executes the
+      # exact global `SetOpExec` + coordinator post-plan!
+      private def execute_distributed_set_op(
+        dist_plan : DistributedPlan,
+        workers : Array(WorkerEndpoint),
+        worker_splits : Hash(WorkerEndpoint, Array(String))?,
+        use_hash_shuffle : Bool,
+        reduce_workers : Array(WorkerEndpoint)?,
+        pool : Columnar::MemoryPool,
+        headers : Hash(String, String),
+        allow_partial : Bool,
+        warnings : Array(DistributedWarning),
+        warnings_mutex : Mutex,
+      ) : Array(Columnar::RecordBatch)
+        set_op = dist_plan.set_op_node.not_nil!
+        left_plan = dist_plan.left_plan.not_nil!
+        right_plan = dist_plan.right_plan.not_nil!
+
+        # For distinct set-ops, pushing local Distinct down onto each branch shrinks network traffic
+        left_branch : LogicalPlan = !set_op.all? && simple_leaf_branch?(left_plan) ? Plan::Distinct.new(left_plan) : left_plan
+        right_branch : LogicalPlan = !set_op.all? && simple_leaf_branch?(right_plan) ? Plan::Distinct.new(right_plan) : right_plan
+
+        owned_batches = [] of Columnar::RecordBatch
+        begin
+          left_exec = build_branch_exec(
+            left_branch,
+            workers,
+            worker_splits,
+            use_hash_shuffle,
+            reduce_workers,
+            pool,
+            headers,
+            allow_partial,
+            warnings,
+            warnings_mutex,
+            owned_batches,
+          )
+          right_exec = build_branch_exec(
+            right_branch,
+            workers,
+            worker_splits,
+            use_hash_shuffle,
+            reduce_workers,
+            pool,
+            headers,
+            allow_partial,
+            warnings,
+            warnings_mutex,
+            owned_batches,
+          )
+
+          set_exec = Physical::SetOpExec.create(left_exec, right_exec, set_op.kind, set_op.schema, all: set_op.all?)
+          run_coordinator_post_plan(dist_plan, set_exec, pool)
+        ensure
+          owned_batches.each(&.release)
+        end
+      end
+
+      private def simple_leaf_branch?(node : LogicalPlan) : Bool
+        case node
+        when Plan::TableScan, Plan::EmptyRelation
+          true
+        when Plan::Filter, Plan::Projection
+          simple_leaf_branch?(node.children[0])
+        else
+          false
+        end
+      end
+
+      private def build_branch_exec(
+        branch : LogicalPlan,
+        workers : Array(WorkerEndpoint),
+        worker_splits : Hash(WorkerEndpoint, Array(String))?,
+        use_hash_shuffle : Bool,
+        reduce_workers : Array(WorkerEndpoint)?,
+        pool : Columnar::MemoryPool,
+        headers : Hash(String, String),
+        allow_partial : Bool,
+        warnings : Array(DistributedWarning),
+        warnings_mutex : Mutex,
+        owned_batches : Array(Columnar::RecordBatch),
+      ) : ExecutionPlan
+        if simple_leaf_branch?(branch) || (branch.is_a?(Plan::Distinct) && simple_leaf_branch?(branch.input))
+          sources = build_worker_substrait_sources(branch, workers, worker_splits)
+          FlightExchangeExec.new(
+            branch.schema,
+            sources,
+            client_pool: @client_pool,
+            headers: headers,
+            max_retries: @max_retries,
+            allow_partial_results: allow_partial,
+            warnings: warnings,
+            warnings_mutex: warnings_mutex,
+          )
+        else
+          sub_dist = @planner.plan(branch)
+          sub_batches = execute_distributed_plan(
+            sub_dist,
+            workers,
+            worker_splits,
+            pool,
+            use_hash_shuffle,
+            reduce_workers,
+            headers,
+            allow_partial,
+            warnings,
+            warnings_mutex,
+          )
+          owned_batches.concat(sub_batches)
+          Physical::MemorySourceExec.new(branch.schema, sub_batches)
+        end
+      end
+
+      private def collect_reducer_results(
+        done : Channel({WorkerEndpoint, Exception?}),
+        count : Int32,
+        allow_partial : Bool,
+        warnings : Array(DistributedWarning),
+        warnings_mutex : Mutex,
+      ) : Array(WorkerEndpoint)
+        healthy = [] of WorkerEndpoint
+        first_err : Exception? = nil
+        count.times do
+          ep, ex = done.receive
+          if ex
+            if allow_partial
+              warnings_mutex.synchronize do
+                warnings << DistributedWarning.new(
+                  "reducer_unavailable",
+                  "Reduce worker #{ep.worker_id} failed: #{ex.message || ex.class.name}",
+                  worker_id: ep.worker_id,
+                )
+              end
+            else
+              first_err ||= ex
+            end
+          else
+            healthy << ep
+          end
+        end
+        raise first_err if first_err
+        healthy
+      end
+
+      private def execute_substrait_stage_and_merge(
+        dist_plan : DistributedPlan,
+        workers : Array(WorkerEndpoint),
+        worker_splits : Hash(WorkerEndpoint, Array(String))?,
+        pool : Columnar::MemoryPool,
+        headers : Hash(String, String),
+        allow_partial : Bool,
+        warnings : Array(DistributedWarning),
+        warnings_mutex : Mutex,
+      ) : Array(Columnar::RecordBatch)
+        sources = build_worker_substrait_sources(dist_plan.worker_plan, workers, worker_splits)
+        exchange = FlightExchangeExec.new(
+          dist_plan.worker_plan.schema,
+          sources,
           client_pool: @client_pool,
           headers: headers,
           max_retries: @max_retries,
@@ -1569,12 +3264,55 @@ module Querious
         run_coordinator_post_plan(dist_plan, exchange, pool)
       end
 
+      private def build_worker_substrait_sources(
+        plan : LogicalPlan,
+        workers : Array(WorkerEndpoint),
+        worker_splits : Hash(WorkerEndpoint, Array(String))?,
+      ) : Array({WorkerEndpoint, Flight::Ticket})
+        base_ticket = make_substrait_ticket(plan)
+        return workers.map { |ep| {ep, base_ticket} } unless worker_splits
+
+        workers.map do |ep|
+          files = worker_splits[ep]?
+          if files && !files.empty?
+            {ep, wrap_ticket_with_files(base_ticket, files)}
+          else
+            {ep, base_ticket}
+          end
+        end
+      end
+
+      private def wrap_ticket_with_files(inner : Flight::Ticket, files : Array(String)) : Flight::Ticket
+        prefix = "files:#{files.to_json}".to_slice
+        io = IO::Memory.new(prefix.size + 1 + inner.ticket.size)
+        io.write(prefix)
+        io.write_byte(0_u8)
+        io.write(inner.ticket)
+        Flight::Ticket.new(io.to_slice)
+      end
+
       private def run_coordinator_post_plan(
         dist_plan : DistributedPlan,
         stage_input_exec : ExecutionPlan,
         pool : Columnar::MemoryPool,
       ) : Array(Columnar::RecordBatch)
         bound_plan = dist_plan.bind_coordinator_plan(stage_input_exec)
+        execute_bound_coordinator_plan(bound_plan, pool)
+      end
+
+      private def run_coordinator_post_ancestors_plan(
+        dist_plan : DistributedPlan,
+        stage_input_exec : ExecutionPlan,
+        pool : Columnar::MemoryPool,
+      ) : Array(Columnar::RecordBatch)
+        bound_plan = dist_plan.bind_post_ancestors_plan(stage_input_exec)
+        execute_bound_coordinator_plan(bound_plan, pool)
+      end
+
+      private def execute_bound_coordinator_plan(
+        bound_plan : LogicalPlan,
+        pool : Columnar::MemoryPool,
+      ) : Array(Columnar::RecordBatch)
         runtime = RuntimeEnv.new(memory_pool: pool, execution_context: @execution_context)
         coord_session = Session.new(runtime)
         phys = coord_session.planner.create_physical_plan(bound_plan, runtime, coord_session.config)
@@ -1602,7 +3340,7 @@ module Querious
               next if fi.descriptor.path.empty?
               tname = fi.descriptor.path.join(".")
               sch = Flight::WireCodec.decode_schema(fi.schema_bytes)
-              sess.register_batches(tname, sch, [] of Columnar::RecordBatch)
+              sess.register_table(tname, SchemaOnlyTable.new(sch))
             end
             return sess
           rescue ex
@@ -1678,12 +3416,19 @@ module Querious
         allow_partial : Bool = false,
         warnings : Array(DistributedWarning)? = nil,
         warnings_mutex : Mutex? = nil,
+        worker_splits : Hash(WorkerEndpoint, Array(String))? = nil,
       ) : {Columnar::Schema, Array(WorkerEndpoint)}
-        payload = req.to_proto
-        action = Flight::Action.new("execute_stage", payload)
+        default_payload = worker_splits ? nil : req.to_proto
         done = Channel({WorkerEndpoint, Columnar::Schema?, Exception?}).new(workers.size)
 
         workers.each do |ep|
+          payload = if (splits = worker_splits) && (files = splits[ep]?) && !files.empty?
+                      req.with_assigned_files(files).to_proto
+                    else
+                      default_payload || req.to_proto
+                    end
+          action = Flight::Action.new("execute_stage", payload)
+
           @execution_context.spawn do
             schema : Columnar::Schema? = nil
             err : Exception? = nil
@@ -1752,6 +3497,30 @@ module Querious
               end
             rescue
               # Best-effort cleanup; TTL reaper guarantees bounded worker RAM on failures
+            ensure
+              done.send(nil)
+            end
+          end
+        end
+
+        workers.size.times { done.receive }
+      end
+
+      private def clear_broadcast_on_workers(
+        table_name : String,
+        workers : Array(WorkerEndpoint),
+        headers : Hash(String, String),
+      ) : Nil
+        action = Flight::Action.new("clear_broadcast", table_name.to_slice)
+        done = Channel(Nil).new(workers.size)
+
+        workers.each do |ep|
+          @execution_context.spawn do
+            begin
+              @client_pool.with_client(ep.host, ep.port) do |client|
+                client.do_action(action, headers: headers)
+              end
+            rescue
             ensure
               done.send(nil)
             end

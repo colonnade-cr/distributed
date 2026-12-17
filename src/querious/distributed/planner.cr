@@ -9,6 +9,12 @@ module Querious
       PartialFinalAggregate
       TopN
       Distinct
+      BroadcastHashJoin
+      PartitionedHashJoin
+      GlobalSort
+      GlobalLimit
+      DistributedWindow
+      DistributedSetOp
     end
 
     # Builds matching Stage-1 `AggregateMode::Partial` and Stage-2
@@ -140,6 +146,34 @@ module Querious
       end
     end
 
+    # Schema-only `TableProvider` used during coordinator SQL planning when
+    # table statistics are unknown (returns `statistics = nil` so cost-based
+    # broadcast join heuristics do not mistake an empty stub for a 0-row table).
+    class SchemaOnlyTable
+      include TableProvider
+
+      getter schema : Columnar::Schema
+
+      def initialize(@schema : Columnar::Schema)
+      end
+
+      def boundedness : Boundedness
+        Boundedness::Bounded
+      end
+
+      def statistics : TableStatistics?
+        nil
+      end
+
+      def scan(
+        projection : Array(Int32)?,
+        filters : Array(LogicalExpr),
+        fetch : Int64?,
+      ) : ExecutionPlan
+        Physical::EmptyExec.new(projection ? @schema.project(projection) : @schema)
+      end
+    end
+
     # `TableProvider` wrapping a pre-built `ExecutionPlan` (e.g. `FlightExchangeExec`
     # or `HashAggregateExec(mode: Final)`) so coordinator post-merge operators
     # (`Filter`/HAVING, `Projection`, `Window`, `Sort`, `Limit`, `Distinct`) execute
@@ -203,6 +237,17 @@ module Querious
       getter hash_key_columns : Array(Int32)
       getter pushed_filters : Array(LogicalExpr)
       getter pushed_projections : Hash(String, Array(Int32)?)
+      getter join_node : Plan::Join?
+      getter cross_join_node : Plan::CrossJoin?
+      getter set_op_node : Plan::SetOp?
+      getter window_node : Plan::Window?
+      getter sort_node : Plan::Sort?
+      getter limit_node : Plan::Limit?
+      getter left_plan : LogicalPlan?
+      getter right_plan : LogicalPlan?
+      getter left_hash_key_columns : Array(Int32)
+      getter right_hash_key_columns : Array(Int32)
+      getter post_stage_ancestors : Array(LogicalPlan)
 
       def initialize(
         @original_plan : LogicalPlan,
@@ -214,6 +259,17 @@ module Querious
         @hash_key_columns : Array(Int32) = [] of Int32,
         @pushed_filters : Array(LogicalExpr) = [] of LogicalExpr,
         @pushed_projections : Hash(String, Array(Int32)?) = {} of String => Array(Int32)?,
+        @join_node : Plan::Join? = nil,
+        @cross_join_node : Plan::CrossJoin? = nil,
+        @set_op_node : Plan::SetOp? = nil,
+        @window_node : Plan::Window? = nil,
+        @sort_node : Plan::Sort? = nil,
+        @limit_node : Plan::Limit? = nil,
+        @left_plan : LogicalPlan? = nil,
+        @right_plan : LogicalPlan? = nil,
+        @left_hash_key_columns : Array(Int32) = [] of Int32,
+        @right_hash_key_columns : Array(Int32) = [] of Int32,
+        @post_stage_ancestors : Array(LogicalPlan) = [] of LogicalPlan,
       )
       end
 
@@ -228,11 +284,32 @@ module Querious
         replace_placeholder(@coordinator_post_plan, bound_provider)
       end
 
+      # Binds `stage_input_exec` directly below `@post_stage_ancestors` (used
+      # when an operator such as `GlobalSort` k-way merge or partitioned
+      # `DistributedWindow` has already been executed before the post-stage spine).
+      def bind_post_ancestors_plan(stage_input_exec : ExecutionPlan) : LogicalPlan
+        bound_scan : LogicalPlan = Plan::TableScan.new(
+          STAGE_PLACEHOLDER_NAME,
+          BoundExecutionTable.new(stage_input_exec)
+        )
+        cur = bound_scan
+        @post_stage_ancestors.reverse_each do |anc|
+          cur = anc.with_new_children([cur] of LogicalPlan)
+        end
+        cur
+      end
+
       def explain : String
         String.build do |io|
           io << "DistributedPlan(kind=" << @stage_kind
           unless @hash_key_columns.empty?
             io << ", hash_keys=" << @hash_key_columns
+          end
+          unless @left_hash_key_columns.empty?
+            io << ", left_keys=" << @left_hash_key_columns
+          end
+          unless @right_hash_key_columns.empty?
+            io << ", right_keys=" << @right_hash_key_columns
           end
           io << ")\n"
           io << "  Stage 1 (Worker):\n"
@@ -260,16 +337,46 @@ module Querious
     # - Always runs `LogicalOptimizer` first so filters (time-range, tenant,
     #   scalar predicates) and column projections are pushed into leaf
     #   `TableScan`s (never running `SELECT *`).
-    # - Splits `Plan::Aggregate` into Stage 1 `Partial` aggregate on workers +
-    #   Stage 2 `Final` merge aggregate on coordinator (or hash-shuffled reduce workers).
-    # - Splits `Limit + Sort` (Top-N) into Stage 1 local Top-N on workers +
+    # - `PartialFinalAggregate`: splits `Plan::Aggregate` into Stage 1 `Partial`
+    #   on workers + Stage 2 `Final` merge on coordinator or hash-shuffled reducers.
+    # - `TopN`: splits `Limit + Sort` into Stage 1 local Top-N on workers +
     #   Stage 2 global merge-sort + limit on coordinator.
-    # - Splits `Distinct` into Stage 1 local Distinct on workers + Stage 2 global Distinct.
-    # - Pushes `Filter`, `Projection`, and bounded `Limit` down on scan-only queries.
+    # - `BroadcastHashJoin`: broadcasts small right side (`resources`, `scopes`,
+    #   `series`, or tables under byte/row broadcast thresholds) to workers
+    #   scanning the large left side.
+    # - `PartitionedHashJoin`: hash-shuffles both left and right sides on join
+    #   keys across reduce workers (supports all join types including `RIGHT`/`FULL`).
+    # - `DistributedSetOp`: executes `UNION [ALL]`, `INTERSECT [ALL]`, and
+    #   `EXCEPT [ALL]` across workers with exact final set-op merge on coordinator.
+    # - `DistributedWindow`: partitions by `PARTITION BY` keys across reduce
+    #   workers when available, or gathers minimal filtered+projected columns
+    #   for global window execution on coordinator.
+    # - `Distinct`: Stage 1 local Distinct on workers + Stage 2 global Distinct.
+    # - `GlobalSort`: unbounded `ORDER BY` without `LIMIT` -> local sort on
+    #   workers -> streaming k-way merge-sort on coordinator.
+    # - `GlobalLimit`: `LIMIT K` without `ORDER BY` -> `LIMIT K` on workers ->
+    #   global `LIMIT K` on coordinator (never returning `(N+1)*K` rows!).
+    # - `ScanOnly`: pure scan/filter/projection queries only; NO query with
+    #   `JOIN`, `Window`, `SetOp`, `ORDER BY`, or `LIMIT` is ever misclassified
+    #   as `ScanOnly`.
     class DistributedPlanner
-      getter optimizer : LogicalOptimizer
+      DEFAULT_BROADCAST_THRESHOLD_BYTES = 10_i64 * 1024 * 1024
+      DEFAULT_BROADCAST_THRESHOLD_ROWS  = 100_000_i64
+      DEFAULT_BROADCAST_TABLES          = Set{"resources", "scopes", "series", "dimensions", "dim", "lookup"}
 
-      def initialize(@optimizer : LogicalOptimizer = LogicalOptimizer.default)
+      getter optimizer : LogicalOptimizer
+      getter broadcast_threshold_bytes : Int64
+      getter broadcast_threshold_rows : Int64
+      getter broadcast_tables : Set(String)
+
+      def initialize(
+        @optimizer : LogicalOptimizer = LogicalOptimizer.default,
+        @broadcast_threshold_bytes : Int64 = DEFAULT_BROADCAST_THRESHOLD_BYTES,
+        @broadcast_threshold_rows : Int64 = DEFAULT_BROADCAST_THRESHOLD_ROWS,
+        broadcast_tables : Enumerable(String) = DEFAULT_BROADCAST_TABLES,
+      )
+        @broadcast_tables = Set(String).new
+        broadcast_tables.each { |t| @broadcast_tables << t.downcase }
       end
 
       def plan_sql(session : Session, sql : String) : DistributedPlan
@@ -280,7 +387,7 @@ module Querious
         optimized = @optimizer.optimize(logical_plan)
         pushed_filters, pushed_projections = collect_scan_pushdowns(optimized)
 
-        # 1. Check for a splittable Aggregate in the unary spine
+        # 1. Check for a splittable Aggregate over a pushable leaf subtree
         if split = find_aggregate_split(optimized)
           ancestors, agg = split
           placeholder = Plan::TableScan.new(
@@ -300,6 +407,7 @@ module Querious
             hash_key_columns: hash_keys,
             pushed_filters: pushed_filters,
             pushed_projections: pushed_projections,
+            post_stage_ancestors: ancestors,
           )
         end
 
@@ -328,12 +436,129 @@ module Querious
             stage_kind: DistributedStageKind::TopN,
             worker_plan: worker_topn,
             coordinator_post_plan: coord_post,
+            sort_node: sort_node,
+            limit_node: limit_node,
             pushed_filters: pushed_filters,
             pushed_projections: pushed_projections,
+            post_stage_ancestors: ancestors_above_limit,
           )
         end
 
-        # 3. Check for Distinct -> pushable child
+        # 3. Check for Join / CrossJoin (BroadcastHashJoin vs PartitionedHashJoin)
+        if jsplit = find_join_split(optimized)
+          ancestors, join_or_cross = jsplit
+          case join_or_cross
+          when Plan::Join
+            left_keys = join_or_cross.on.map { |lk, _| join_or_cross.left.schema.index_of(lk) }
+            right_keys = join_or_cross.on.map { |_, rk| join_or_cross.right.schema.index_of(rk) }
+
+            can_broadcast = (
+              join_or_cross.join_type.inner? ||
+              join_or_cross.join_type.left? ||
+              join_or_cross.join_type.left_semi? ||
+              join_or_cross.join_type.left_anti?
+            ) && small_broadcast_candidate?(join_or_cross.right)
+
+            kind = can_broadcast ? DistributedStageKind::BroadcastHashJoin : DistributedStageKind::PartitionedHashJoin
+            placeholder = Plan::TableScan.new(
+              DistributedPlan::STAGE_PLACEHOLDER_NAME,
+              PlaceholderStageTable.new(join_or_cross.schema)
+            )
+            coord_post = rebuild_ancestors(ancestors, placeholder)
+
+            return DistributedPlan.new(
+              original_plan: logical_plan,
+              optimized_plan: optimized,
+              stage_kind: kind,
+              worker_plan: join_or_cross,
+              coordinator_post_plan: coord_post,
+              join_node: join_or_cross,
+              left_plan: join_or_cross.left,
+              right_plan: join_or_cross.right,
+              left_hash_key_columns: left_keys,
+              right_hash_key_columns: right_keys,
+              pushed_filters: pushed_filters,
+              pushed_projections: pushed_projections,
+              post_stage_ancestors: ancestors,
+            )
+          when Plan::CrossJoin
+            placeholder = Plan::TableScan.new(
+              DistributedPlan::STAGE_PLACEHOLDER_NAME,
+              PlaceholderStageTable.new(join_or_cross.schema)
+            )
+            coord_post = rebuild_ancestors(ancestors, placeholder)
+
+            return DistributedPlan.new(
+              original_plan: logical_plan,
+              optimized_plan: optimized,
+              stage_kind: DistributedStageKind::BroadcastHashJoin,
+              worker_plan: join_or_cross,
+              coordinator_post_plan: coord_post,
+              cross_join_node: join_or_cross,
+              left_plan: join_or_cross.left,
+              right_plan: join_or_cross.right,
+              pushed_filters: pushed_filters,
+              pushed_projections: pushed_projections,
+              post_stage_ancestors: ancestors,
+            )
+          end
+        end
+
+        # 4. Check for SetOp (UNION / UNION ALL / INTERSECT / EXCEPT)
+        if ssplit = find_set_op_split(optimized)
+          ancestors, set_op = ssplit
+          placeholder = Plan::TableScan.new(
+            DistributedPlan::STAGE_PLACEHOLDER_NAME,
+            PlaceholderStageTable.new(set_op.schema)
+          )
+          coord_post = rebuild_ancestors(ancestors, placeholder)
+
+          return DistributedPlan.new(
+            original_plan: logical_plan,
+            optimized_plan: optimized,
+            stage_kind: DistributedStageKind::DistributedSetOp,
+            worker_plan: set_op,
+            coordinator_post_plan: coord_post,
+            set_op_node: set_op,
+            left_plan: set_op.left,
+            right_plan: set_op.right,
+            pushed_filters: pushed_filters,
+            pushed_projections: pushed_projections,
+            post_stage_ancestors: ancestors,
+          )
+        end
+
+        # 5. Check for Window (`ROW_NUMBER`, `RANK`, `SUM/AVG/... OVER (...)`)
+        if wsplit = find_window_split(optimized)
+          ancestors, win_node = wsplit
+          part_keys = extract_window_partition_keys(win_node)
+
+          # Stage 1 scans minimal filtered+projected columns; Stage 2 executes
+          # Window either hash-partitioned on reduce workers (when PARTITION BY
+          # keys are present) or globally on coordinator.
+          worker_input = win_node.input
+          placeholder = Plan::TableScan.new(
+            DistributedPlan::STAGE_PLACEHOLDER_NAME,
+            PlaceholderStageTable.new(worker_input.schema)
+          )
+          coord_win = Plan::Window.new(placeholder, win_node.window_exprs)
+          coord_post = rebuild_ancestors(ancestors, coord_win)
+
+          return DistributedPlan.new(
+            original_plan: logical_plan,
+            optimized_plan: optimized,
+            stage_kind: DistributedStageKind::DistributedWindow,
+            worker_plan: worker_input,
+            coordinator_post_plan: coord_post,
+            window_node: win_node,
+            hash_key_columns: part_keys,
+            pushed_filters: pushed_filters,
+            pushed_projections: pushed_projections,
+            post_stage_ancestors: ancestors,
+          )
+        end
+
+        # 6. Check for Distinct -> pushable child
         if dist = find_distinct_split(optimized)
           ancestors, distinct_node = dist
           placeholder = Plan::TableScan.new(
@@ -351,22 +576,66 @@ module Querious
             coordinator_post_plan: coord_post,
             pushed_filters: pushed_filters,
             pushed_projections: pushed_projections,
+            post_stage_ancestors: ancestors,
           )
         end
 
-        # 4. General Scan / Filter / Projection (with optional Limit pushdown)
-        ancestors, pushable = split_pushable_subtree(optimized)
-        worker_plan : LogicalPlan = pushable
-        if !ancestors.empty? && ancestors.last.is_a?(Plan::Limit)
-          lim = ancestors.last.as(Plan::Limit)
-          if f = lim.fetch
-            worker_plan = Plan::Limit.new(pushable, 0_i64, lim.skip + f)
-          end
+        # 7. Check for GlobalSort (unbounded ORDER BY without LIMIT)
+        if gsort = find_global_sort_split(optimized)
+          ancestors, sort_node = gsort
+          placeholder = Plan::TableScan.new(
+            DistributedPlan::STAGE_PLACEHOLDER_NAME,
+            PlaceholderStageTable.new(sort_node.schema)
+          )
+          coord_sort = Plan::Sort.new(placeholder, sort_node.exprs)
+          coord_post = rebuild_ancestors(ancestors, coord_sort)
+
+          return DistributedPlan.new(
+            original_plan: logical_plan,
+            optimized_plan: optimized,
+            stage_kind: DistributedStageKind::GlobalSort,
+            worker_plan: sort_node,
+            coordinator_post_plan: coord_post,
+            sort_node: sort_node,
+            pushed_filters: pushed_filters,
+            pushed_projections: pushed_projections,
+            post_stage_ancestors: ancestors,
+          )
         end
 
+        # 8. Check for GlobalLimit (LIMIT K / OFFSET without ORDER BY)
+        if glim = find_global_limit_split(optimized)
+          ancestors, lim_node = glim
+          worker_plan : LogicalPlan = if f = lim_node.fetch
+                                        Plan::Limit.new(lim_node.input, 0_i64, lim_node.skip + f)
+                                      else
+                                        lim_node.input
+                                      end
+          placeholder = Plan::TableScan.new(
+            DistributedPlan::STAGE_PLACEHOLDER_NAME,
+            PlaceholderStageTable.new(worker_plan.schema)
+          )
+          coord_lim = Plan::Limit.new(placeholder, lim_node.skip, lim_node.fetch)
+          coord_post = rebuild_ancestors(ancestors, coord_lim)
+
+          return DistributedPlan.new(
+            original_plan: logical_plan,
+            optimized_plan: optimized,
+            stage_kind: DistributedStageKind::GlobalLimit,
+            worker_plan: worker_plan,
+            coordinator_post_plan: coord_post,
+            limit_node: lim_node,
+            pushed_filters: pushed_filters,
+            pushed_projections: pushed_projections,
+            post_stage_ancestors: ancestors,
+          )
+        end
+
+        # 9. Pure Scan / Filter / Projection
+        ancestors, pushable = split_pushable_subtree(optimized)
         placeholder = Plan::TableScan.new(
           DistributedPlan::STAGE_PLACEHOLDER_NAME,
-          PlaceholderStageTable.new(worker_plan.schema)
+          PlaceholderStageTable.new(pushable.schema)
         )
         coord_post = rebuild_ancestors(ancestors, placeholder)
 
@@ -374,10 +643,11 @@ module Querious
           original_plan: logical_plan,
           optimized_plan: optimized,
           stage_kind: DistributedStageKind::ScanOnly,
-          worker_plan: worker_plan,
+          worker_plan: pushable,
           coordinator_post_plan: coord_post,
           pushed_filters: pushed_filters,
           pushed_projections: pushed_projections,
+          post_stage_ancestors: ancestors,
         )
       end
 
@@ -431,6 +701,57 @@ module Querious
         end
       end
 
+      # Walks the unary spine looking for a `Plan::Join` or `Plan::CrossJoin`.
+      private def find_join_split(root : LogicalPlan) : {Array(LogicalPlan), Plan::Join | Plan::CrossJoin}?
+        ancestors = [] of LogicalPlan
+        cur = root
+        loop do
+          case cur
+          when Plan::Join, Plan::CrossJoin
+            return {ancestors, cur}
+          when Plan::Limit, Plan::Sort, Plan::Projection, Plan::Filter, Plan::Aggregate, Plan::Window, Plan::Distinct
+            ancestors << cur
+            cur = cur.children[0]
+          else
+            return nil
+          end
+        end
+      end
+
+      # Walks the unary spine looking for a `Plan::SetOp`.
+      private def find_set_op_split(root : LogicalPlan) : {Array(LogicalPlan), Plan::SetOp}?
+        ancestors = [] of LogicalPlan
+        cur = root
+        loop do
+          case cur
+          when Plan::SetOp
+            return {ancestors, cur}
+          when Plan::Limit, Plan::Sort, Plan::Projection, Plan::Filter, Plan::Aggregate, Plan::Window, Plan::Distinct
+            ancestors << cur
+            cur = cur.children[0]
+          else
+            return nil
+          end
+        end
+      end
+
+      # Walks the unary spine looking for a `Plan::Window`.
+      private def find_window_split(root : LogicalPlan) : {Array(LogicalPlan), Plan::Window}?
+        ancestors = [] of LogicalPlan
+        cur = root
+        loop do
+          case cur
+          when Plan::Window
+            return {ancestors, cur}
+          when Plan::Limit, Plan::Sort, Plan::Projection, Plan::Filter, Plan::Distinct
+            ancestors << cur
+            cur = cur.children[0]
+          else
+            return nil
+          end
+        end
+      end
+
       # Looks for `Distinct -> pushable_tree`.
       private def find_distinct_split(root : LogicalPlan) : {Array(LogicalPlan), Plan::Distinct}?
         ancestors = [] of LogicalPlan
@@ -447,6 +768,124 @@ module Querious
             return nil
           end
         end
+      end
+
+      # Walks the unary spine looking for a `Plan::Sort` (unbounded ORDER BY without LIMIT).
+      private def find_global_sort_split(root : LogicalPlan) : {Array(LogicalPlan), Plan::Sort}?
+        ancestors = [] of LogicalPlan
+        cur = root
+        loop do
+          case cur
+          when Plan::Sort
+            return {ancestors, cur} if pushable_leaf_tree?(cur.input)
+            return nil
+          when Plan::Limit, Plan::Projection, Plan::Filter
+            ancestors << cur
+            cur = cur.children[0]
+          else
+            return nil
+          end
+        end
+      end
+
+      # Walks the unary spine looking for a `Plan::Limit` (LIMIT K without ORDER BY).
+      private def find_global_limit_split(root : LogicalPlan) : {Array(LogicalPlan), Plan::Limit}?
+        ancestors = [] of LogicalPlan
+        cur = root
+        loop do
+          case cur
+          when Plan::Limit
+            return {ancestors, cur} if pushable_leaf_tree?(cur.input)
+            return nil
+          when Plan::Projection, Plan::Filter
+            ancestors << cur
+            cur = cur.children[0]
+          else
+            return nil
+          end
+        end
+      end
+
+      # Extracts common `PARTITION BY` input column indices across all window
+      # expressions in `win`. Returns empty array if any window expression has no
+      # `PARTITION BY`, uses non-column expressions, or if expressions disagree.
+      private def extract_window_partition_keys(win : Plan::Window) : Array(Int32)
+        return [] of Int32 if win.window_exprs.empty?
+        in_schema = win.input.schema
+        common : Array(Int32)? = nil
+
+        win.window_exprs.each do |we|
+          unwrapped = we.is_a?(AliasExpr) ? we.expr : we
+          return [] of Int32 unless unwrapped.is_a?(WindowExpr)
+          parts = unwrapped.partition_by
+          return [] of Int32 if parts.empty?
+
+          indices = [] of Int32
+          parts.each do |pe|
+            return [] of Int32 unless pe.is_a?(ColumnExpr)
+            idx = in_schema.index_of?(pe.name)
+            return [] of Int32 unless idx
+            indices << idx
+          end
+
+          if c = common
+            return [] of Int32 unless c == indices
+          else
+            common = indices
+          end
+        end
+
+        common || [] of Int32
+      end
+
+      # Returns true when the right side of a join is a small dimension / lookup
+      # table suitable for `BroadcastHashJoin` (matched either by well-known
+      # small table name like `resources`/`scopes`/`series` or by `TableStatistics`
+      # within `broadcast_threshold_bytes` and `broadcast_threshold_rows`).
+      private def small_broadcast_candidate?(node : LogicalPlan) : Bool
+        scans = [] of Plan::TableScan
+        collect_table_scans(node, scans)
+        return false if scans.empty?
+
+        # Well-known small dimension tables (e.g., OTel resources/scopes/series)
+        if scans.all? { |s| @broadcast_tables.includes?(unqualified_table_name(s.table_name)) }
+          return true
+        end
+
+        # Statistics-driven CBO broadcast eligibility check
+        total_rows = 0_i64
+        total_bytes = 0_i64
+        has_stats = true
+
+        scans.each do |scan|
+          stats = scan.provider.statistics
+          if stats.nil? || (stats.row_count.nil? && stats.total_byte_size.nil?)
+            has_stats = false
+            break
+          end
+          if rc = stats.row_count
+            total_rows += rc
+          end
+          if tb = stats.total_byte_size
+            total_bytes += tb
+          end
+        end
+
+        return false unless has_stats
+        total_bytes <= @broadcast_threshold_bytes && total_rows <= @broadcast_threshold_rows
+      end
+
+      private def unqualified_table_name(name : String) : String
+        dot = name.rindex('.')
+        base = dot ? name[(dot + 1)..] : name
+        base.downcase
+      end
+
+      private def collect_table_scans(node : LogicalPlan, out_scans : Array(Plan::TableScan)) : Nil
+        if node.is_a?(Plan::TableScan)
+          out_scans << node
+        end
+        node.children.each { |c| collect_table_scans(c, out_scans) }
       end
 
       private def split_pushable_subtree(root : LogicalPlan) : {Array(LogicalPlan), LogicalPlan}
