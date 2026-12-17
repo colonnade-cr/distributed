@@ -53,12 +53,16 @@ module Querious
       getter normalized_query_hash : UInt64
       getter bucket_start_ns : Int64
       getter bucket_end_ns : Int64
+      getter time_column : String
+      getter? include_cold : Bool
 
       def initialize(
         @tenant_id : String,
         @normalized_query_hash : UInt64,
         @bucket_start_ns : Int64,
         @bucket_end_ns : Int64,
+        @time_column : String = "ts",
+        @include_cold : Bool = false,
       )
       end
     end
@@ -215,6 +219,25 @@ module Querious
         true
       end
 
+      # Evicts and deterministically releases all cached entries belonging to
+      # `tenant_id`, returning the number of evicted entries.
+      def invalidate_tenant(tenant_id : String) : Int32
+        evicted = [] of CacheEntry
+        @mutex.synchronize do
+          @entries.reject! do |key, entry|
+            if key.tenant_id == tenant_id
+              @current_bytes -= entry.byte_size
+              evicted << entry
+              true
+            else
+              false
+            end
+          end
+        end
+        evicted.each(&.release)
+        evicted.size
+      end
+
       # Clears all cached entries and deterministically releases all off-GC batches.
       def clear : Nil
         evicted = @mutex.synchronize do
@@ -328,15 +351,58 @@ module Querious
         end
 
         pred = "#{time_column} >= #{start_ns} AND #{time_column} < #{end_ns}"
-        if m = /\bWHERE\b/i.match(sql_template)
-          insert_pos = m.end.not_nil!
+        if span = find_top_level_clause(sql_template, /\bWHERE\b/i)
+          insert_pos = span[1]
           "#{sql_template[0...insert_pos]} (#{pred}) AND #{sql_template[insert_pos..]}"
-        elsif m = /\b(GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|OFFSET)\b/i.match(sql_template)
-          insert_pos = m.begin.not_nil!
+        elsif span = find_top_level_clause(sql_template, /\b(GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|OFFSET)\b/i)
+          insert_pos = span[0]
           "#{sql_template[0...insert_pos]} WHERE #{pred} #{sql_template[insert_pos..]}"
         else
           "#{sql_template} WHERE #{pred}"
         end
+      end
+
+      private def self.find_top_level_clause(sql : String, pattern : Regex) : {Int32, Int32}?
+        depth = 0
+        in_single = false
+        in_double = false
+        i = 0
+        len = sql.bytesize
+
+        while i < len
+          b = sql.byte_at(i)
+          if in_single
+            in_single = false if b == '\''.ord
+            i += 1
+            next
+          elsif in_double
+            in_double = false if b == '"'.ord
+            i += 1
+            next
+          end
+
+          case b
+          when '\''.ord
+            in_single = true
+          when '"'.ord
+            in_double = true
+          when '('.ord
+            depth += 1
+          when ')'.ord
+            depth -= 1 if depth > 0
+          else
+            if depth == 0
+              prev_word = i > 0 && ((c = sql.byte_at(i - 1)) && ((c >= 'a'.ord && c <= 'z'.ord) || (c >= 'A'.ord && c <= 'Z'.ord) || (c >= '0'.ord && c <= '9'.ord) || c == '_'.ord))
+              if !prev_word
+                if m = pattern.match(sql, i, options: Regex::MatchOptions::ANCHORED)
+                  return {m.begin.not_nil!, m.end.not_nil!}
+                end
+              end
+            end
+          end
+          i += 1
+        end
+        nil
       end
 
       # Splits `[start_ns, end_ns)` into aligned sub-windows on `split_interval`,
@@ -382,6 +448,57 @@ module Querious
           )
         end
 
+        # Window functions (ROW_NUMBER/RANK/running SUM OVER) and SetOps
+        # (UNION/INTERSECT/EXCEPT) cannot be safely computed by concatenating
+        # independent time sub-windows: execute over the full [start_ns, end_ns)
+        # range instead (with full-window caching when immutable).
+        if template_dist.stage_kind.distributed_window? || template_dist.stage_kind.distributed_set_op?
+          full_win = TimeWindow.new(start_ns, end_ns, aligned: false)
+          full_key = QueryCacheKey.new(
+            tenant_id,
+            query_hash,
+            start_ns,
+            end_ns,
+            time_column: time_column,
+            include_cold: include_cold,
+          )
+          if cached = @cache.get(full_key)
+            return FrontendQueryResult.new(
+              cached[0],
+              cached[1],
+              [] of DistributedWarning,
+              [full_win],
+              1,
+              0,
+            )
+          end
+
+          full_res = @coordinator.execute_distributed_query(
+            sample_sql,
+            pool: pool,
+            session: plan_sess,
+            include_cold: include_cold,
+            cold_worker_count: cold_worker_count,
+            allow_partial_results: allow_partial_results,
+            tenant_id: tenant_id,
+            headers: headers,
+            cold_files: cold_files,
+          )
+          out_batches = full_res.batches.map(&.retain)
+          out_schema = full_res.schema
+          out_warns = full_res.warnings.dup
+          full_res.release
+          @cache.put(full_key, out_schema, out_batches, now_ns: now_ns)
+          return FrontendQueryResult.new(
+            out_schema,
+            out_batches,
+            out_warns,
+            [full_win],
+            0,
+            1,
+          )
+        end
+
         use_partial_agg = template_dist.stage_kind.partial_final_aggregate?
         use_worker_stage = template_dist.stage_kind.top_n? ||
                            template_dist.stage_kind.global_sort? ||
@@ -398,7 +515,14 @@ module Querious
         done = Channel(Nil).new(windows.size)
 
         windows.each_with_index do |win, idx|
-          cache_key = QueryCacheKey.new(tenant_id, query_hash, win.start_ns, win.end_ns)
+          cache_key = QueryCacheKey.new(
+            tenant_id,
+            query_hash,
+            win.start_ns,
+            win.end_ns,
+            time_column: time_column,
+            include_cold: include_cold,
+          )
 
           # Fast synchronous cache lookup before spawning a fiber
           if cached = @cache.get(cache_key)
@@ -499,13 +623,11 @@ module Querious
           raise err
         end
 
-        # Merge sub-window outputs cleanly according to query kind
-        merged_batches = begin
-          merge_subwindow_batches(template_dist, sub_schema, all_batches, pool)
-        rescue ex
-          all_batches.each(&.release)
-          raise ex
-        end
+        # Merge sub-window outputs cleanly according to query kind.
+        # Note: `merge_subwindow_batches` owns releasing `all_batches` in its own
+        # `ensure` blocks when consuming them, so we must NOT double-release here
+        # (which would cause a UAF on batches still retained in `QueryResultCache`).
+        merged_batches = merge_subwindow_batches(template_dist, sub_schema, all_batches, pool)
 
         FrontendQueryResult.new(
           template_dist.output_schema,
@@ -525,9 +647,9 @@ module Querious
       ) : Array(Columnar::RecordBatch)
         case dist_plan.stage_kind
         when DistributedStageKind::PartialFinalAggregate
-          agg = dist_plan.aggregate_node.not_nil!
-          p_schema = sub_schema || PartialAggregateBuilder.partial_schema_for(agg)
           begin
+            agg = dist_plan.aggregate_node.not_nil!
+            p_schema = sub_schema || PartialAggregateBuilder.partial_schema_for(agg)
             src = Physical::MemorySourceExec.new(p_schema, sub_batches)
             final_exec = PartialAggregateBuilder.build_final(agg, src)
             run_merge_plan(dist_plan.bind_coordinator_plan(final_exec), pool)

@@ -106,7 +106,7 @@ module Querious
       end
 
       def self.with_files(files : Array(String)?, &)
-        return yield if files.nil? || files.empty?
+        return yield if files.nil?
         fid = Fiber.current.object_id
         prev = @@mutex.synchronize do
           old = @@by_fiber[fid]?
@@ -124,6 +124,10 @@ module Querious
             end
           end
         end
+      end
+
+      def self.with_files(files : Set(String)?, &)
+        with_files(files.try(&.to_a)) { yield }
       end
     end
 
@@ -351,8 +355,10 @@ module Querious
       getter upstream_sources : Array(UpstreamShuffleSource)
       getter partial_schema_bytes : Bytes?
       getter assigned_files : Array(String)
+      getter? has_assigned_files : Bool
       getter right_upstream_sources : Array(UpstreamShuffleSource)
       getter right_schema_bytes : Bytes?
+      getter join_interval : IntervalBound?
 
       def initialize(
         @stage_id : String,
@@ -366,7 +372,14 @@ module Querious
         @assigned_files : Array(String) = [] of String,
         @right_upstream_sources : Array(UpstreamShuffleSource) = [] of UpstreamShuffleSource,
         @right_schema_bytes : Bytes? = nil,
+        has_assigned_files : Bool? = nil,
+        @join_interval : IntervalBound? = nil,
       )
+        @has_assigned_files = has_assigned_files.nil? ? !@assigned_files.empty? : has_assigned_files
+      end
+
+      def effective_assigned_files : Array(String)?
+        @has_assigned_files ? @assigned_files : nil
       end
 
       def with_assigned_files(files : Array(String)) : StageRequest
@@ -382,6 +395,8 @@ module Querious
           assigned_files: files,
           right_upstream_sources: @right_upstream_sources,
           right_schema_bytes: @right_schema_bytes,
+          has_assigned_files: true,
+          join_interval: @join_interval,
         )
       end
 
@@ -412,6 +427,17 @@ module Querious
         if rs = @right_schema_bytes
           w.write_bytes_field_always(11, rs)
         end
+        if @has_assigned_files
+          w.write_bool_field(12, true)
+        end
+        if iv = @join_interval
+          iw = Substrait::ProtoWriter.new
+          iw.write_string_field_always(1, iv.left_time_col)
+          iw.write_string_field_always(2, iv.right_time_col)
+          iw.write_int64_field(3, iv.lower_ns, emit_default: true)
+          iw.write_int64_field(4, iv.upper_ns, emit_default: true)
+          w.write_message_field(13, iw.to_slice)
+        end
         w.to_slice
       end
 
@@ -425,8 +451,10 @@ module Querious
         upstream = [] of UpstreamShuffleSource
         partial_sch : Bytes? = nil
         assigned_files = [] of String
+        has_assigned_files = false
         right_upstream = [] of UpstreamShuffleSource
         right_sch : Bytes? = nil
+        join_interval : IntervalBound? = nil
 
         r = Substrait::ProtoReader.new(bytes)
         r.each_field do |fn, wt|
@@ -439,9 +467,28 @@ module Querious
           when 6  then mode = StageMode.from_value?(r.read_int32) || StageMode::Normal
           when 7  then upstream << UpstreamShuffleSource.from_proto(r.read_bytes)
           when 8  then partial_sch = r.read_bytes
-          when 9  then assigned_files << r.read_string
+          when 9
+            assigned_files << r.read_string
+            has_assigned_files = true
           when 10 then right_upstream << UpstreamShuffleSource.from_proto(r.read_bytes)
           when 11 then right_sch = r.read_bytes
+          when 12 then has_assigned_files = r.read_bool
+          when 13
+            ir = Substrait::ProtoReader.new(r.read_bytes)
+            lcol = ""
+            rcol = ""
+            low = 0_i64
+            high = 0_i64
+            ir.each_field do |ifn, iwt|
+              case ifn
+              when 1 then lcol = ir.read_string
+              when 2 then rcol = ir.read_string
+              when 3 then low = ir.read_int64
+              when 4 then high = ir.read_int64
+              else        ir.skip(iwt)
+              end
+            end
+            join_interval = IntervalBound.new(lcol, rcol, low, high)
           else         r.skip(wt)
           end
         end
@@ -458,6 +505,8 @@ module Querious
           assigned_files: assigned_files,
           right_upstream_sources: right_upstream,
           right_schema_bytes: right_sch,
+          has_assigned_files: has_assigned_files,
+          join_interval: join_interval,
         )
       end
     end
@@ -782,7 +831,7 @@ module Querious
                  raise Error.new("execute_stage requires either sql or substrait_bytes")
                end
 
-        assigned = req.assigned_files.empty? ? nil : req.assigned_files
+        assigned = req.effective_assigned_files
         plan = bind_assigned_files(plan, assigned) if assigned
 
         num_parts = Math.max(1, req.num_partitions)
@@ -985,14 +1034,29 @@ module Querious
           left_keys = join.on.map { |lk, _| left_schema.index_of(lk) }
           right_keys = join.on.map { |_, rk| right_schema.index_of(rk) }
 
-          join_exec = Physical::HashJoinExec.new(
-            left_ex,
-            right_ex,
-            left_keys,
-            right_keys,
-            join.join_type,
-            join.schema,
-          )
+          effective_interval = req.join_interval || join.interval
+          join_exec : ExecutionPlan = if effective_interval
+            unless join.join_type.inner?
+              raise UnsupportedError.new("SymmetricHashJoinExec currently supports Inner joins, got #{join.join_type}")
+            end
+            Physical::SymmetricHashJoinExec.new(
+              left_ex,
+              right_ex,
+              left_keys,
+              right_keys,
+              join.schema,
+              effective_interval,
+            )
+          else
+            Physical::HashJoinExec.new(
+              left_ex,
+              right_ex,
+              left_keys,
+              right_keys,
+              join.join_type,
+              join.schema,
+            )
+          end
           join_exec.execute(0, build_task_context(cancel))
         when StageMode::PartitionedWindow
           win = extract_window_root(plan)
@@ -2512,17 +2576,32 @@ module Querious
             warnings_mutex,
           )
         else
-          # TopN, Distinct, GlobalLimit, or ScanOnly
-          execute_substrait_stage_and_merge(
-            dist_plan,
-            target_workers,
-            worker_splits,
-            pool,
-            leg_headers,
-            allow_partial_results,
-            warnings,
-            warnings_mutex,
-          )
+          # TopN, Distinct, GlobalLimit, or ScanOnly (including safe fallback for nested joins)
+          if dist_plan.stage_kind.scan_only? && (dist_plan.worker_plan.is_a?(Plan::Join) || dist_plan.worker_plan.is_a?(Plan::CrossJoin))
+            execute_nested_join_fallback(
+              dist_plan,
+              target_workers,
+              worker_splits,
+              use_hash_shuffle,
+              reduce_workers,
+              pool,
+              leg_headers,
+              allow_partial_results,
+              warnings,
+              warnings_mutex,
+            )
+          else
+            execute_substrait_stage_and_merge(
+              dist_plan,
+              target_workers,
+              worker_splits,
+              pool,
+              leg_headers,
+              allow_partial_results,
+              warnings,
+              warnings_mutex,
+            )
+          end
         end
       end
 
@@ -2553,6 +2632,14 @@ module Querious
           splits.each do |cw, assigned|
             next if assigned.empty?
             combined << cw unless combined.any? { |e| e.worker_id == cw.worker_id }
+          end
+          if combined.empty? && !chosen_cold.empty?
+            combined << chosen_cold[0]
+          end
+          # Explicitly bind every worker in `combined` absent from `splits` to an
+          # empty cold-file list so no worker ever receives an unrestricted cold scan.
+          combined.each do |ep|
+            splits[ep] ||= [] of String
           end
           return {combined, splits}
         end
@@ -2742,14 +2829,20 @@ module Querious
               begin
                 src = Physical::MemorySourceExec.new(right_plan.schema, retained_for_ep)
                 ctx = TaskContext.new(RuntimeEnv.new(memory_pool: pool, execution_context: @execution_context))
-                stream = src.execute(0, ctx)
                 @client_pool.with_client(ep.host, ep.port) do |client|
-                  client.do_put(
-                    Flight::FlightDescriptor.for_path([bcast_name]),
-                    stream,
-                    pool,
-                    headers: headers,
-                  )
+                  # Create a fresh stream inside `with_client` so a transparent reconnect
+                  # retry broadcasts all right-side rows rather than an exhausted stream!
+                  stream = src.execute(0, ctx)
+                  begin
+                    client.do_put(
+                      Flight::FlightDescriptor.for_path([bcast_name]),
+                      stream,
+                      pool,
+                      headers: headers,
+                    )
+                  ensure
+                    stream.close
+                  end
                 end
               rescue ex
                 err = ex
@@ -2901,6 +2994,7 @@ module Querious
               partial_schema_bytes: left_sch_bytes,
               right_upstream_sources: right_up,
               right_schema_bytes: right_sch_bytes,
+              join_interval: join.interval,
             )
             action2 = Flight::Action.new("execute_stage", req2.to_proto)
 
@@ -3264,6 +3358,59 @@ module Querious
         run_coordinator_post_plan(dist_plan, exchange, pool)
       end
 
+      private def execute_nested_join_fallback(
+        dist_plan : DistributedPlan,
+        workers : Array(WorkerEndpoint),
+        worker_splits : Hash(WorkerEndpoint, Array(String))?,
+        use_hash_shuffle : Bool,
+        reduce_workers : Array(WorkerEndpoint)?,
+        pool : Columnar::MemoryPool,
+        headers : Hash(String, String),
+        allow_partial : Bool,
+        warnings : Array(DistributedWarning),
+        warnings_mutex : Mutex,
+      ) : Array(Columnar::RecordBatch)
+        owned_batches = [] of Columnar::RecordBatch
+        begin
+          join_exec : ExecutionPlan = case wp = dist_plan.worker_plan
+          when Plan::Join
+            left_exec = build_branch_exec(
+              wp.left, workers, worker_splits, use_hash_shuffle, reduce_workers,
+              pool, headers, allow_partial, warnings, warnings_mutex, owned_batches,
+            )
+            right_exec = build_branch_exec(
+              wp.right, workers, worker_splits, use_hash_shuffle, reduce_workers,
+              pool, headers, allow_partial, warnings, warnings_mutex, owned_batches,
+            )
+            left_keys = wp.on.map { |lk, _| wp.left.schema.index_of(lk) }
+            right_keys = wp.on.map { |_, rk| wp.right.schema.index_of(rk) }
+            if iv = wp.interval
+              unless wp.join_type.inner?
+                raise UnsupportedError.new("SymmetricHashJoinExec currently supports Inner joins, got #{wp.join_type}")
+              end
+              Physical::SymmetricHashJoinExec.new(left_exec, right_exec, left_keys, right_keys, wp.schema, iv)
+            else
+              Physical::HashJoinExec.new(left_exec, right_exec, left_keys, right_keys, wp.join_type, wp.schema)
+            end
+          when Plan::CrossJoin
+            left_exec = build_branch_exec(
+              wp.left, workers, worker_splits, use_hash_shuffle, reduce_workers,
+              pool, headers, allow_partial, warnings, warnings_mutex, owned_batches,
+            )
+            right_exec = build_branch_exec(
+              wp.right, workers, worker_splits, use_hash_shuffle, reduce_workers,
+              pool, headers, allow_partial, warnings, warnings_mutex, owned_batches,
+            )
+            Physical::CrossJoinExec.new(left_exec, right_exec, wp.schema)
+          else
+            raise Error.new("Unexpected worker_plan #{wp.class} in execute_nested_join_fallback")
+          end
+          run_coordinator_post_plan(dist_plan, join_exec, pool)
+        ensure
+          owned_batches.each(&.release)
+        end
+      end
+
       private def build_worker_substrait_sources(
         plan : LogicalPlan,
         workers : Array(WorkerEndpoint),
@@ -3273,12 +3420,8 @@ module Querious
         return workers.map { |ep| {ep, base_ticket} } unless worker_splits
 
         workers.map do |ep|
-          files = worker_splits[ep]?
-          if files && !files.empty?
-            {ep, wrap_ticket_with_files(base_ticket, files)}
-          else
-            {ep, base_ticket}
-          end
+          files = worker_splits[ep]? || [] of String
+          {ep, wrap_ticket_with_files(base_ticket, files)}
         end
       end
 
@@ -3422,7 +3565,8 @@ module Querious
         done = Channel({WorkerEndpoint, Columnar::Schema?, Exception?}).new(workers.size)
 
         workers.each do |ep|
-          payload = if (splits = worker_splits) && (files = splits[ep]?) && !files.empty?
+          payload = if splits = worker_splits
+                      files = splits[ep]? || [] of String
                       req.with_assigned_files(files).to_proto
                     else
                       default_payload || req.to_proto

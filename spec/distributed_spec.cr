@@ -1250,4 +1250,615 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
       end
     end
   end
+
+  it "prevents QueryFrontend double-release UAF on merge failure, isolates cache keys by time_column/include_cold, invalidates per tenant, and runs Window/SetOp over the full range" do
+    with_checked_pool do |pool|
+      ctx = Fiber::ExecutionContext::Parallel.new("dist-rg3-frontend", maximum: 4)
+      hour_ns = 3_600_000_000_000_i64
+      base_ns = 1_700_000_000_000_000_000_i64 - (1_700_000_000_000_000_000_i64 % hour_ns)
+      now_ns = base_ns + 10_i64 * hour_ns # all 3 hours are historical/cacheable
+
+      # 1. QueryCacheKey includes time_column and include_cold; invalidate_tenant releases deterministically
+      k_a1 = Querious::Distributed::QueryCacheKey.new("tenant-a", 123_u64, base_ns, base_ns + hour_ns, time_column: "ts", include_cold: false)
+      k_a2 = Querious::Distributed::QueryCacheKey.new("tenant-a", 123_u64, base_ns, base_ns + hour_ns, time_column: "ingest_ts", include_cold: false)
+      k_a3 = Querious::Distributed::QueryCacheKey.new("tenant-a", 123_u64, base_ns, base_ns + hour_ns, time_column: "ts", include_cold: true)
+      k_b1 = Querious::Distributed::QueryCacheKey.new("tenant-b", 123_u64, base_ns, base_ns + hour_ns, time_column: "ts", include_cold: false)
+      k_a1.should_not eq(k_a2)
+      k_a1.should_not eq(k_a3)
+      k_a2.should_not eq(k_a3)
+
+      c_schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+      ])
+      cache = Querious::Distributed::QueryResultCache.new(max_bytes: 1_048_576_i64, cache_safety_lag: 5.minutes)
+      begin
+        b1 = Querious::Columnar::RecordBatch.new(c_schema, [Querious::Columnar::Int64Array.from_values([1_i64], pool: pool)] of Querious::Columnar::ColumnArray)
+        b2 = Querious::Columnar::RecordBatch.new(c_schema, [Querious::Columnar::Int64Array.from_values([2_i64], pool: pool)] of Querious::Columnar::ColumnArray)
+        b3 = Querious::Columnar::RecordBatch.new(c_schema, [Querious::Columnar::Int64Array.from_values([3_i64], pool: pool)] of Querious::Columnar::ColumnArray)
+        begin
+          cache.put(k_a1, c_schema, [b1], now_ns: now_ns).should be_true
+          cache.put(k_a2, c_schema, [b2], now_ns: now_ns).should be_true
+          cache.put(k_b1, c_schema, [b3], now_ns: now_ns).should be_true
+          cache.entry_count.should eq(3)
+
+          evicted = cache.invalidate_tenant("tenant-a")
+          evicted.should eq(2)
+          cache.entry_count.should eq(1)
+          cache.get(k_a1).should be_nil
+          cache.get(k_a2).should be_nil
+          got_b = cache.get(k_b1).not_nil!
+          got_b[1][0]["v"].as(Querious::Columnar::Int64Array).to_a.should eq([3_i64])
+          got_b[1].each(&.release)
+
+          cache.invalidate_tenant("tenant-b").should eq(1)
+          cache.entry_count.should eq(0)
+          cache.current_bytes.should eq(0_i64)
+        ensure
+          b1.release
+          b2.release
+          b3.release
+        end
+      ensure
+        cache.close
+      end
+
+      # 2. Live QueryFrontend tests across 2 hot workers + 1 cold worker
+      ev_schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("ingest_ts", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
+        Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+      ])
+      set_schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("tag", Querious::Columnar::DataType.utf8_view, nullable: false),
+      ])
+
+      s1 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      t1 = s1.register_batches("events", ev_schema, [Querious::Columnar::RecordBatch.new(ev_schema, [
+        Querious::Columnar::Int64Array.from_values([base_ns + 100_i64, base_ns + hour_ns + 100_i64, base_ns + 2_i64 * hour_ns + 100_i64], pool: pool),
+        Querious::Columnar::Int64Array.from_values([base_ns + 100_i64, base_ns + 100_i64, base_ns + 100_i64], pool: pool),
+        Querious::Columnar::Utf8ViewArray.from_values(["east", "west", "east"], pool: pool),
+        Querious::Columnar::Float64Array.from_values([10.0, 20.0, 30.0], pool: pool),
+      ] of Querious::Columnar::ColumnArray)])
+      ta1 = s1.register_batches("set_a", set_schema, [Querious::Columnar::RecordBatch.new(set_schema, [
+        Querious::Columnar::Int64Array.from_values([base_ns + 100_i64, base_ns + hour_ns + 100_i64], pool: pool),
+        Querious::Columnar::Utf8ViewArray.from_values(["alpha", "beta"], pool: pool),
+      ] of Querious::Columnar::ColumnArray)])
+      tb1 = s1.register_batches("set_b", set_schema, [Querious::Columnar::RecordBatch.new(set_schema, [
+        Querious::Columnar::Int64Array.from_values([base_ns + hour_ns + 200_i64], pool: pool),
+        Querious::Columnar::Utf8ViewArray.from_values(["alpha"], pool: pool),
+      ] of Querious::Columnar::ColumnArray)])
+
+      s2 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      t2 = s2.register_batches("events", ev_schema, [Querious::Columnar::RecordBatch.new(ev_schema, [
+        Querious::Columnar::Int64Array.from_values([base_ns + 200_i64, base_ns + hour_ns + 200_i64, base_ns + 2_i64 * hour_ns + 200_i64], pool: pool),
+        Querious::Columnar::Int64Array.from_values([base_ns + 200_i64, base_ns + 200_i64, base_ns + 200_i64], pool: pool),
+        Querious::Columnar::Utf8ViewArray.from_values(["west", "east", "west"], pool: pool),
+        Querious::Columnar::Float64Array.from_values([40.0, 50.0, 60.0], pool: pool),
+      ] of Querious::Columnar::ColumnArray)])
+      ta2 = s2.register_batches("set_a", set_schema, [Querious::Columnar::RecordBatch.new(set_schema, [
+        Querious::Columnar::Int64Array.from_values([base_ns + 2_i64 * hour_ns + 100_i64], pool: pool),
+        Querious::Columnar::Utf8ViewArray.from_values(["gamma"], pool: pool),
+      ] of Querious::Columnar::ColumnArray)])
+      tb2 = s2.register_batches("set_b", set_schema, [Querious::Columnar::RecordBatch.new(set_schema, [
+        Querious::Columnar::Int64Array.from_values([base_ns + 2_i64 * hour_ns + 200_i64], pool: pool),
+        Querious::Columnar::Utf8ViewArray.from_values(["delta"], pool: pool),
+      ] of Querious::Columnar::ColumnArray)])
+
+      s_cold = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      t_cold = s_cold.register_batches("events", ev_schema, [Querious::Columnar::RecordBatch.new(ev_schema, [
+        Querious::Columnar::Int64Array.from_values([base_ns + 300_i64], pool: pool),
+        Querious::Columnar::Int64Array.from_values([base_ns + 300_i64], pool: pool),
+        Querious::Columnar::Utf8ViewArray.from_values(["east"], pool: pool),
+        Querious::Columnar::Float64Array.from_values([1000.0], pool: pool),
+      ] of Querious::Columnar::ColumnArray)])
+
+      w1 = Querious::Distributed::FlightWorkerNode.new("rg3-fe-1", s1, port: 0, exec_ctx: ctx, role: Querious::Cluster::NodeRole::Ingester)
+      w2 = Querious::Distributed::FlightWorkerNode.new("rg3-fe-2", s2, port: 0, exec_ctx: ctx, role: Querious::Cluster::NodeRole::Ingester)
+      wc = Querious::Distributed::FlightWorkerNode.new("rg3-fe-cold", s_cold, port: 0, exec_ctx: ctx, role: Querious::Cluster::NodeRole::QueryWorker)
+      [w1, w2, wc].each(&.start)
+
+      coord = Querious::Distributed::DistributedCoordinator.new(
+        [w1.endpoint, w2.endpoint],
+        cold_endpoints: [wc.endpoint],
+        execution_context: ctx,
+      )
+      frontend = Querious::Distributed::QueryFrontend.new(
+        coord,
+        split_interval: 1.hour,
+        max_parallel_splits: 4,
+        max_cache_bytes: 16_i64 * 1024 * 1024,
+        cache_safety_lag: 5.minutes,
+      )
+
+      begin
+        # 2a. Same SQL with different time_column or include_cold MUST NOT collide in cache!
+        r_ts = frontend.execute_time_range(
+          "SELECT SUM(amount) AS s FROM events",
+          start_ns: base_ns,
+          end_ns: base_ns + hour_ns,
+          time_column: "ts",
+          tenant_id: "t1",
+          pool: pool,
+          now_ns: now_ns,
+          include_cold: false,
+        )
+        begin
+          r_ts.cache_hits.should eq(0)
+          r_ts.batches[0]["s"].as(Querious::Columnar::Float64Array).to_a.should eq([50.0]) # 10 + 40
+        ensure
+          r_ts.release
+        end
+
+        r_ingest = frontend.execute_time_range(
+          "SELECT SUM(amount) AS s FROM events",
+          start_ns: base_ns,
+          end_ns: base_ns + hour_ns,
+          time_column: "ingest_ts",
+          tenant_id: "t1",
+          pool: pool,
+          now_ns: now_ns,
+          include_cold: false,
+        )
+        begin
+          r_ingest.cache_hits.should eq(0)
+          r_ingest.batches[0]["s"].as(Querious::Columnar::Float64Array).to_a.should eq([210.0]) # all 6 hot rows
+        ensure
+          r_ingest.release
+        end
+
+        r_cold = frontend.execute_time_range(
+          "SELECT SUM(amount) AS s FROM events",
+          start_ns: base_ns,
+          end_ns: base_ns + hour_ns,
+          time_column: "ts",
+          tenant_id: "t1",
+          pool: pool,
+          now_ns: now_ns,
+          include_cold: true,
+        )
+        begin
+          r_cold.cache_hits.should eq(0)
+          r_cold.batches[0]["s"].as(Querious::Columnar::Float64Array).to_a.should eq([1050.0]) # 10 + 40 + 1000
+        ensure
+          r_cold.release
+        end
+
+        # 2b. No double-release UAF when merge_subwindow_batches raises AFTER caching partial batches!
+        # `MIN(region)` cannot be pushed below Aggregate, so Stage-1 partial batches succeed and are
+        # cached, then coordinator FinalAggregate + HAVING CAST(MIN(region) AS BIGINT) raises in merge!
+        bad_sql = "SELECT region, SUM(amount) AS s FROM events GROUP BY region HAVING CAST(MIN(region) AS BIGINT) > 0"
+        expect_raises(Exception) do
+          frontend.execute_time_range(
+            bad_sql,
+            start_ns: base_ns,
+            end_ns: base_ns + 2_i64 * hour_ns,
+            time_column: "ts",
+            tenant_id: "uaf-tenant",
+            pool: pool,
+            now_ns: now_ns,
+          )
+        end
+        # Cached partial batches MUST still be valid (refcount == 1, NOT freed by a duplicate release!)
+        bad_hash = Querious::Distributed::QueryFrontend.normalize_query_hash(bad_sql)
+        bad_key = Querious::Distributed::QueryCacheKey.new("uaf-tenant", bad_hash, base_ns, base_ns + hour_ns, time_column: "ts", include_cold: false)
+        cached_partial = frontend.cache.get(bad_key).not_nil!
+        cached_partial[1].sum(&.row_count).should be > 0
+        cached_partial[1].each(&.release)
+        frontend.cache.invalidate_tenant("uaf-tenant").should eq(2)
+
+        # 2c. DistributedWindow over multi-hour range runs over FULL [start_ns, end_ns) (never resetting ROW_NUMBER per bucket!)
+        win_res = frontend.execute_time_range(
+          "SELECT ts, ROW_NUMBER() OVER (ORDER BY ts ASC) AS rn FROM events ORDER BY ts ASC",
+          start_ns: base_ns,
+          end_ns: base_ns + 3_i64 * hour_ns,
+          time_column: "ts",
+          tenant_id: "t-win",
+          pool: pool,
+          now_ns: now_ns,
+        )
+        begin
+          win_res.windows.size.should eq(1)
+          rns = [] of Int64
+          win_res.batches.each do |b|
+            arr = b["rn"].as(Querious::Columnar::Int64Array)
+            b.row_count.times { |r| rns << arr[r].not_nil! }
+          end
+          rns.should eq([1_i64, 2_i64, 3_i64, 4_i64, 5_i64, 6_i64])
+        ensure
+          win_res.release
+        end
+
+        # 2d. DistributedSetOp (EXCEPT) over multi-hour range runs over FULL [start_ns, end_ns):
+        # "alpha" appears in set_a (hour 0) and in set_b (hour 1) -> MUST be excluded!
+        except_res = frontend.execute_time_range(
+          "SELECT tag FROM set_a WHERE ts >= {{start_ns}} AND ts < {{end_ns}} EXCEPT SELECT tag FROM set_b WHERE ts >= {{start_ns}} AND ts < {{end_ns}} ORDER BY tag ASC",
+          start_ns: base_ns,
+          end_ns: base_ns + 3_i64 * hour_ns,
+          time_column: "ts",
+          tenant_id: "t-setop",
+          pool: pool,
+          now_ns: now_ns,
+        )
+        begin
+          except_res.windows.size.should eq(1)
+          tags = [] of String
+          except_res.batches.each do |b|
+            arr = b["tag"].as(Querious::Columnar::Utf8ViewArray)
+            b.row_count.times { |r| tags << arr[r].not_nil! }
+          end
+          tags.should eq(["beta", "gamma"])
+        ensure
+          except_res.release
+        end
+      ensure
+        frontend.close
+        coord.close
+        [w1, w2, wc].each(&.stop)
+        [t1, ta1, tb1, t2, ta2, tb2, t_cold].each(&.release)
+      end
+    end
+  end
+
+  it "recreates a fresh DoPut stream on BroadcastHashJoin stale-connection retry instead of broadcasting 0 rows" do
+    with_checked_pool do |pool|
+      ctx = Fiber::ExecutionContext::Parallel.new("dist-rg3-bcast-retry", maximum: 4)
+
+      sales_schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("res_id", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+      ])
+      res_schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("res_id", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
+      ])
+
+      s1 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      t_sales = s1.register_batches("sales", sales_schema, [Querious::Columnar::RecordBatch.new(sales_schema, [
+        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+        Querious::Columnar::Float64Array.from_values([10.0, 25.0], pool: pool),
+      ] of Querious::Columnar::ColumnArray)])
+      t_res = s1.register_batches("resources", res_schema, [Querious::Columnar::RecordBatch.new(res_schema, [
+        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+        Querious::Columnar::Utf8ViewArray.from_values(["auth", "billing"], pool: pool),
+      ] of Querious::Columnar::ColumnArray)])
+
+      worker = Querious::Distributed::FlightWorkerNode.new("bcast-w1", s1, port: 0, exec_ctx: ctx)
+      worker.start
+
+      # Transparent TCP proxy that drops connection #1 mid-DoPut to force FlightClientPool reconnect retry!
+      proxy = TCPServer.new("127.0.0.1", 0)
+      proxy_port = proxy.local_address.port
+      proxy_closed = Atomic(Bool).new(false)
+      doput_dropped = Atomic(Bool).new(false)
+
+      spawn do
+        while !proxy_closed.get
+          accepted = proxy.accept?
+          break unless accepted
+          cli_sock = accepted
+          spawn do
+            srv : TCPSocket? = nil
+            begin
+              srv_sock = TCPSocket.new("127.0.0.1", worker.port)
+              srv = srv_sock
+              srv_sock.tcp_nodelay = true
+              cli_sock.tcp_nodelay = true
+
+              # Server -> Client pump
+              spawn do
+                buf = Bytes.new(8192)
+                begin
+                  loop do
+                    n = srv_sock.read(buf)
+                    break if n == 0
+                    cli_sock.write(buf[0, n])
+                    cli_sock.flush
+                  end
+                rescue
+                ensure
+                  cli_sock.close rescue nil
+                end
+              end
+
+              # Client -> Server pump (inject fault on first DoPut frame!)
+              buf = Bytes.new(8192)
+              loop do
+                n = cli_sock.read(buf)
+                break if n == 0
+                slice = buf[0, n]
+                if !doput_dropped.get && String.new(slice).includes?("DoPut")
+                  if !doput_dropped.swap(true)
+                    cli_sock.close rescue nil
+                    srv_sock.close rescue nil
+                    break
+                  end
+                end
+                srv_sock.write(slice)
+                srv_sock.flush
+              end
+            rescue
+            ensure
+              cli_sock.close rescue nil
+              srv.try { |s| s.close rescue nil }
+            end
+          end
+        end
+      end
+
+      proxy_ep = Querious::Distributed::WorkerEndpoint.new("bcast-w1", "127.0.0.1", proxy_port)
+      coord = Querious::Distributed::DistributedCoordinator.new([proxy_ep], execution_context: ctx)
+      begin
+        res = coord.execute_distributed_query(
+          "SELECT r.service, s.amount FROM sales s JOIN resources r ON s.res_id = r.res_id ORDER BY r.service ASC",
+          pool: pool,
+        )
+        begin
+          doput_dropped.get.should be_true
+          res.plan.stage_kind.should eq(Querious::Distributed::DistributedStageKind::BroadcastHashJoin)
+          res.row_count.should eq(2_i64)
+          res.batches[0]["service"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["auth", "billing"])
+          res.batches[0]["amount"].as(Querious::Columnar::Float64Array).to_a.should eq([10.0, 25.0])
+        ensure
+          res.release
+        end
+      ensure
+        coord.close
+        proxy_closed.set(true)
+        proxy.close rescue nil
+        worker.stop
+        t_sales.release
+        t_res.release
+      end
+    end
+  end
+
+  it "safely handles nested joins & windows in DistributedPlanner and preserves join.interval in StageMode::PartitionedJoin" do
+    with_checked_pool do |pool|
+      ctx = Fiber::ExecutionContext::Parallel.new("dist-rg3-planner", maximum: 4)
+
+      a_schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("va", Querious::Columnar::DataType.int64, nullable: false),
+      ])
+      b_schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("vb", Querious::Columnar::DataType.int64, nullable: false),
+      ])
+      c_schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("vc", Querious::Columnar::DataType.int64, nullable: false),
+      ])
+
+      s1 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      ta1 = s1.register_batches("tbl_a", a_schema, [Querious::Columnar::RecordBatch.new(a_schema, [
+        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+        Querious::Columnar::Int64Array.from_values([100_i64, 500_i64], pool: pool),
+        Querious::Columnar::Int64Array.from_values([10_i64, 20_i64], pool: pool),
+      ] of Querious::Columnar::ColumnArray)])
+      tb1 = s1.register_batches("tbl_b", b_schema, [Querious::Columnar::RecordBatch.new(b_schema, [
+        Querious::Columnar::Int64Array.from_values([2_i64], pool: pool),
+        Querious::Columnar::Int64Array.from_values([100_i64], pool: pool), # |500 - 100| = 400 > 10!
+        Querious::Columnar::Int64Array.from_values([200_i64], pool: pool),
+      ] of Querious::Columnar::ColumnArray)])
+      tc1 = s1.register_batches("tbl_c", c_schema, [Querious::Columnar::RecordBatch.new(c_schema, [
+        Querious::Columnar::Int64Array.from_values([1_i64], pool: pool),
+        Querious::Columnar::Int64Array.from_values([1000_i64], pool: pool),
+      ] of Querious::Columnar::ColumnArray)])
+
+      s2 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      ta2 = s2.register_batches("tbl_a", a_schema, [Querious::Columnar::RecordBatch.new(a_schema, [
+        Querious::Columnar::Int64Array.from_values([1_i64], pool: pool),
+        Querious::Columnar::Int64Array.from_values([105_i64], pool: pool),
+        Querious::Columnar::Int64Array.from_values([30_i64], pool: pool),
+      ] of Querious::Columnar::ColumnArray)])
+      tb2 = s2.register_batches("tbl_b", b_schema, [Querious::Columnar::RecordBatch.new(b_schema, [
+        Querious::Columnar::Int64Array.from_values([1_i64], pool: pool),
+        Querious::Columnar::Int64Array.from_values([102_i64], pool: pool), # within [-10, +10] of 100 and 105!
+        Querious::Columnar::Int64Array.from_values([100_i64], pool: pool),
+      ] of Querious::Columnar::ColumnArray)])
+      tc2 = s2.register_batches("tbl_c", c_schema, [Querious::Columnar::RecordBatch.new(c_schema, [
+        Querious::Columnar::Int64Array.from_values([2_i64], pool: pool),
+        Querious::Columnar::Int64Array.from_values([2000_i64], pool: pool),
+      ] of Querious::Columnar::ColumnArray)])
+
+      w1 = Querious::Distributed::FlightWorkerNode.new("pl-w1", s1, port: 0, exec_ctx: ctx)
+      w2 = Querious::Distributed::FlightWorkerNode.new("pl-w2", s2, port: 0, exec_ctx: ctx)
+      [w1, w2].each(&.start)
+
+      coord = Querious::Distributed::DistributedCoordinator.new([w1.endpoint, w2.endpoint], execution_context: ctx)
+      begin
+        # 1. Nested 3-way join: find_join_split must NOT treat non-pushable inner Join as a single pushable leaf;
+        # fallback must compute exact cross-worker 3-way join!
+        j3_res = coord.execute_distributed_query(
+          "SELECT a.k, a.va, b.vb, c.vc FROM tbl_a a JOIN tbl_b b ON a.k = b.k JOIN tbl_c c ON a.k = c.k ORDER BY a.va ASC",
+          pool: pool,
+        )
+        begin
+          j3_res.plan.stage_kind.should eq(Querious::Distributed::DistributedStageKind::ScanOnly)
+          j3_res.row_count.should eq(3_i64)
+          j3_res.batches[0]["va"].as(Querious::Columnar::Int64Array).to_a.should eq([10_i64, 20_i64, 30_i64])
+          j3_res.batches[0]["vb"].as(Querious::Columnar::Int64Array).to_a.should eq([100_i64, 200_i64, 100_i64])
+          j3_res.batches[0]["vc"].as(Querious::Columnar::Int64Array).to_a.should eq([1000_i64, 2000_i64, 1000_i64])
+        ensure
+          j3_res.release
+        end
+
+        # 2. Nested Window over Window: worker_plan must be a pure pushable leaf (NOT an inner Window!)
+        nested_win_res = coord.execute_distributed_query(
+          "SELECT k, va, rn, ROW_NUMBER() OVER (ORDER BY rn DESC) AS rn2 FROM (SELECT k, va, ROW_NUMBER() OVER (ORDER BY va ASC) AS rn FROM tbl_a) sub ORDER BY va ASC",
+          pool: pool,
+        )
+        begin
+          nested_win_res.plan.worker_plan.is_a?(Querious::Plan::Window).should be_false
+          rns = nested_win_res.batches[0]["rn"].as(Querious::Columnar::Int64Array).to_a
+          rn2s = nested_win_res.batches[0]["rn2"].as(Querious::Columnar::Int64Array).to_a
+          rns.should eq([1_i64, 2_i64, 3_i64])
+          rn2s.should eq([3_i64, 2_i64, 1_i64])
+        ensure
+          nested_win_res.release
+        end
+
+        # 3. StageMode::PartitionedJoin preserves join.interval (SymmetricHashJoinExec)!
+        # k=1: left ts=100,105 vs right ts=102 -> diff -2, +3 (inside [-10, 10] -> 2 matches!)
+        # k=2: left ts=500 vs right ts=100 -> diff +400 (OUTSIDE [-10, 10] -> 0 matches!)
+        iv_scan_a = Querious::Plan::TableScan.new("tbl_a", Querious::Distributed::SchemaOnlyTable.new(a_schema))
+        iv_scan_b = Querious::Plan::TableScan.new("tbl_b", Querious::Distributed::SchemaOnlyTable.new(b_schema))
+        iv_bound = Querious::IntervalBound.new("ts", "ts", -10_i64, 10_i64)
+        iv_join = Querious::Plan::Join.new(iv_scan_a, iv_scan_b, [{"k", "k"}], Querious::JoinType::Inner, interval: iv_bound)
+        iv_res = coord.execute_distributed_query(iv_join, pool: pool)
+        begin
+          iv_res.plan.stage_kind.should eq(Querious::Distributed::DistributedStageKind::PartitionedHashJoin)
+          iv_res.row_count.should eq(2_i64)
+          vas = [] of Int64
+          iv_res.batches.each do |b|
+            arr = b["va"].as(Querious::Columnar::Int64Array)
+            b.row_count.times { |r| vas << arr[r].not_nil! }
+          end
+          vas.sort.should eq([10_i64, 30_i64])
+        ensure
+          iv_res.release
+        end
+      ensure
+        coord.close
+        [w1, w2].each(&.stop)
+        [ta1, tb1, tc1, ta2, tb2, tc2].each(&.release)
+      end
+    end
+  end
+
+  it "distinguishes nil vs empty assigned_files and never sends unrestricted cold scans to workers absent from worker_splits" do
+    with_checked_pool do |pool|
+      ctx = Fiber::ExecutionContext::Parallel.new("dist-rg3-empty-splits", maximum: 4)
+      schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
+        Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+      ])
+
+      # 1. AssignedFilesContext distinguishes nil (unrestricted) vs empty Set/Array (0 files!)
+      Querious::Distributed::AssignedFilesContext.with_files(nil.as(Array(String)?)) do
+        Querious::Distributed::AssignedFilesContext.current.should be_nil
+      end
+      Querious::Distributed::AssignedFilesContext.with_files(Set(String).new) do
+        Querious::Distributed::AssignedFilesContext.current.should eq([] of String)
+      end
+
+      # 2. StageRequest preserves explicit empty assigned_files over protobuf!
+      unrestricted_req = Querious::Distributed::StageRequest.from_proto(
+        Querious::Distributed::StageRequest.new(stage_id: "s-unr", sql: "SELECT 1").to_proto
+      )
+      unrestricted_req.has_assigned_files?.should be_false
+      unrestricted_req.effective_assigned_files.should be_nil
+
+      empty_split_req = Querious::Distributed::StageRequest.from_proto(
+        Querious::Distributed::StageRequest.new(stage_id: "s-emp", sql: "SELECT 1").with_assigned_files([] of String).to_proto
+      )
+      empty_split_req.has_assigned_files?.should be_true
+      empty_split_req.effective_assigned_files.should eq([] of String)
+
+      # 3. Cluster with 2 hot+cold (NodeRole::All) workers + 1 cold QueryWorker, all mounting the same 4 cold files!
+      all_files = ["f0.parquet", "f1.parquet", "f2.parquet", "f3.parquet"]
+      cold_tables = [] of Querious::Distributed::ShardedColdTable
+
+      make_cold_table = -> do
+        fm = {} of String => Array(Querious::Columnar::RecordBatch)
+        all_files.each_with_index do |path, idx|
+          fm[path] = [Querious::Columnar::RecordBatch.new(schema, [
+            Querious::Columnar::Utf8ViewArray.from_values([idx.even? ? "east" : "west"], pool: pool),
+            Querious::Columnar::Float64Array.from_values([(idx + 1).to_f64 * 10.0], pool: pool),
+          ] of Querious::Columnar::ColumnArray)]
+        end
+        ct = Querious::Distributed::ShardedColdTable.new(schema, fm)
+        cold_tables << ct
+        ct
+      end
+
+      s_hot = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s_hot.register_table("cold_tbl", make_cold_table.call)
+      s_c1 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s_c1.register_table("cold_tbl", make_cold_table.call)
+      s_c2 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s_c2.register_table("cold_tbl", make_cold_table.call)
+
+      w_hot = Querious::Distributed::FlightWorkerNode.new("hot-1", s_hot, port: 0, exec_ctx: ctx, role: Querious::Cluster::NodeRole::Ingester)
+      w_c1 = Querious::Distributed::FlightWorkerNode.new("cold-1", s_c1, port: 0, exec_ctx: ctx, role: Querious::Cluster::NodeRole::QueryWorker)
+      w_c2 = Querious::Distributed::FlightWorkerNode.new("cold-2", s_c2, port: 0, exec_ctx: ctx, role: Querious::Cluster::NodeRole::QueryWorker)
+      [w_hot, w_c1, w_c2].each(&.start)
+
+      coord = Querious::Distributed::DistributedCoordinator.new(
+        [w_hot.endpoint],
+        cold_endpoints: [w_c1.endpoint, w_c2.endpoint],
+        execution_context: ctx,
+      )
+      begin
+        # 3a. include_cold: true with single cold_files: ["f0.parquet"] -> ONLY f0 scanned ONCE (hot-1 & unassigned cold worker scan 0 cold files!)
+        agg_one = coord.execute_distributed_query(
+          "SELECT region, SUM(amount) AS s FROM cold_tbl GROUP BY region",
+          pool: pool,
+          include_cold: true,
+          cold_files: ["f0.parquet"],
+        )
+        begin
+          agg_one.row_count.should eq(1_i64)
+          agg_one.batches[0]["s"].as(Querious::Columnar::Float64Array).to_a.should eq([10.0])
+          cold_tables.flat_map(&.scanned_files).should eq(["f0.parquet"])
+        ensure
+          agg_one.release
+        end
+
+        # 3b. Direct DoGet path (ScanOnly / GlobalSort) with single cold_files: ["f1.parquet"] -> ONLY f1 scanned ONCE!
+        cold_tables.each(&.reset_scanned_files)
+        scan_one = coord.execute_distributed_query(
+          "SELECT region, amount FROM cold_tbl ORDER BY amount ASC",
+          pool: pool,
+          include_cold: true,
+          cold_files: ["f1.parquet"],
+        )
+        begin
+          scan_one.row_count.should eq(1_i64)
+          scan_one.batches[0]["amount"].as(Querious::Columnar::Float64Array).to_a.should eq([20.0])
+          cold_tables.flat_map(&.scanned_files).should eq(["f1.parquet"])
+        ensure
+          scan_one.release
+        end
+
+        # 3c. include_cold: true with explicit empty cold_files: [] -> 0 files scanned, 0 rows returned!
+        cold_tables.each(&.reset_scanned_files)
+        empty_res = coord.execute_distributed_query(
+          "SELECT region, amount FROM cold_tbl",
+          pool: pool,
+          include_cold: true,
+          cold_files: [] of String,
+        )
+        begin
+          empty_res.row_count.should eq(0_i64)
+          cold_tables.flat_map(&.scanned_files).should be_empty
+        ensure
+          empty_res.release
+        end
+
+        # 3d. Aggregate with explicit empty cold_files: [] -> 0 files scanned!
+        cold_tables.each(&.reset_scanned_files)
+        empty_agg = coord.execute_distributed_query(
+          "SELECT region, SUM(amount) AS s FROM cold_tbl GROUP BY region",
+          pool: pool,
+          include_cold: true,
+          cold_files: [] of String,
+        )
+        begin
+          empty_agg.row_count.should eq(0_i64)
+          cold_tables.flat_map(&.scanned_files).should be_empty
+        ensure
+          empty_agg.release
+        end
+      ensure
+        coord.close
+        [w_hot, w_c1, w_c2].each(&.stop)
+        cold_tables.each(&.release)
+      end
+    end
+  end
 end

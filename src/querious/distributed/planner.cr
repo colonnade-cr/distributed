@@ -452,7 +452,7 @@ module Querious
             left_keys = join_or_cross.on.map { |lk, _| join_or_cross.left.schema.index_of(lk) }
             right_keys = join_or_cross.on.map { |_, rk| join_or_cross.right.schema.index_of(rk) }
 
-            can_broadcast = (
+            can_broadcast = join_or_cross.interval.nil? && (
               join_or_cross.join_type.inner? ||
               join_or_cross.join_type.left? ||
               join_or_cross.join_type.left_semi? ||
@@ -701,14 +701,18 @@ module Querious
         end
       end
 
-      # Walks the unary spine looking for a `Plan::Join` or `Plan::CrossJoin`.
+      # Walks the unary spine looking for a `Plan::Join` or `Plan::CrossJoin`
+      # whose left and right inputs are both pushable leaf subtrees.
       private def find_join_split(root : LogicalPlan) : {Array(LogicalPlan), Plan::Join | Plan::CrossJoin}?
         ancestors = [] of LogicalPlan
         cur = root
         loop do
           case cur
           when Plan::Join, Plan::CrossJoin
-            return {ancestors, cur}
+            if pushable_leaf_tree?(cur.left) && pushable_leaf_tree?(cur.right)
+              return {ancestors, cur}
+            end
+            return nil
           when Plan::Limit, Plan::Sort, Plan::Projection, Plan::Filter, Plan::Aggregate, Plan::Window, Plan::Distinct
             ancestors << cur
             cur = cur.children[0]
@@ -735,14 +739,18 @@ module Querious
         end
       end
 
-      # Walks the unary spine looking for a `Plan::Window`.
+      # Walks the unary spine looking for a `Plan::Window` over a pushable leaf subtree.
       private def find_window_split(root : LogicalPlan) : {Array(LogicalPlan), Plan::Window}?
         ancestors = [] of LogicalPlan
         cur = root
         loop do
           case cur
           when Plan::Window
-            return {ancestors, cur}
+            if pushable_leaf_tree?(cur.input)
+              return {ancestors, cur}
+            end
+            ancestors << cur
+            cur = cur.input
           when Plan::Limit, Plan::Sort, Plan::Projection, Plan::Filter, Plan::Distinct
             ancestors << cur
             cur = cur.children[0]
