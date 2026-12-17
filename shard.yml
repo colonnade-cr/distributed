@@ -5,7 +5,7 @@ authors:
   - Stephen Belanger
 
 description: |
-  Distributed multi-node query execution over Apache Arrow Flight and Substrait for Querious.
+  Multi-stage distributed query engine over Apache Arrow Flight, Substrait, and Cluster gossip for Querious.
 
 crystal: '>= 1.22.0'
 license: MIT
@@ -16,4 +16,7 @@ dependencies:
     branch: main
   querious-substrait:
     github: querious-cr/substrait
+    branch: main
+  querious-cluster:
+    github: querious-cr/cluster
     branch: main

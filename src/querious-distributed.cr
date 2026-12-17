@@ -1,3 +1,5 @@
 require "querious-flight"
 require "querious-substrait"
+require "querious-cluster"
+require "./querious/distributed/planner"
 require "./querious/distributed/distributed"
