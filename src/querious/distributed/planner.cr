@@ -432,10 +432,10 @@ module Querious
           )
           coord_sort = Plan::Sort.new(placeholder, sort_node.exprs)
           coord_mid : LogicalPlan = if mp = middle_proj
-                                      Plan::Projection.new(coord_sort, mp.exprs)
-                                    else
-                                      coord_sort
-                                    end
+            Plan::Projection.new(coord_sort, mp.exprs)
+          else
+            coord_sort
+          end
           coord_limit = Plan::Limit.new(coord_mid, limit_node.skip, limit_node.fetch)
           coord_post = rebuild_ancestors(ancestors_above_limit, coord_limit)
 
@@ -618,10 +618,10 @@ module Querious
         if (spine_mask & MASK_LIMIT) != 0_u8 && (glim = find_global_limit_split(optimized))
           ancestors, lim_node = glim
           worker_plan : LogicalPlan = if f = lim_node.fetch
-                                        Plan::Limit.new(lim_node.input, 0_i64, lim_node.skip + f)
-                                      else
-                                        lim_node.input
-                                      end
+            Plan::Limit.new(lim_node.input, 0_i64, lim_node.skip + f)
+          else
+            lim_node.input
+          end
           placeholder = Plan::TableScan.new(
             DistributedPlan::STAGE_PLACEHOLDER_NAME,
             PlaceholderStageTable.new(worker_plan.schema)
@@ -984,13 +984,13 @@ module Querious
           out_scans << node
         when Plan::EmptyRelation
           return
-        when Plan::Projection     then collect_table_scans(node.input, out_scans)
-        when Plan::Filter         then collect_table_scans(node.input, out_scans)
-        when Plan::Limit          then collect_table_scans(node.input, out_scans)
-        when Plan::Sort           then collect_table_scans(node.input, out_scans)
-        when Plan::Aggregate      then collect_table_scans(node.input, out_scans)
-        when Plan::Window         then collect_table_scans(node.input, out_scans)
-        when Plan::Distinct       then collect_table_scans(node.input, out_scans)
+        when Plan::Projection then collect_table_scans(node.input, out_scans)
+        when Plan::Filter     then collect_table_scans(node.input, out_scans)
+        when Plan::Limit      then collect_table_scans(node.input, out_scans)
+        when Plan::Sort       then collect_table_scans(node.input, out_scans)
+        when Plan::Aggregate  then collect_table_scans(node.input, out_scans)
+        when Plan::Window     then collect_table_scans(node.input, out_scans)
+        when Plan::Distinct   then collect_table_scans(node.input, out_scans)
         when Plan::Join
           collect_table_scans(node.left, out_scans)
           collect_table_scans(node.right, out_scans)

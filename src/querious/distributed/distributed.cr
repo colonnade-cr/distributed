@@ -459,14 +459,14 @@ module Querious
         r = Substrait::ProtoReader.new(bytes)
         r.each_field do |fn, wt|
           case fn
-          when 1  then stage_id = r.read_string
-          when 2  then sql = r.read_string
-          when 3  then substrait_bytes = r.read_bytes
-          when 4  then num_partitions = r.read_int32
-          when 5  then r.read_packed_int32(wt, hash_keys)
-          when 6  then mode = StageMode.from_value?(r.read_int32) || StageMode::Normal
-          when 7  then upstream << UpstreamShuffleSource.from_proto(r.read_bytes)
-          when 8  then partial_sch = r.read_bytes
+          when 1 then stage_id = r.read_string
+          when 2 then sql = r.read_string
+          when 3 then substrait_bytes = r.read_bytes
+          when 4 then num_partitions = r.read_int32
+          when 5 then r.read_packed_int32(wt, hash_keys)
+          when 6 then mode = StageMode.from_value?(r.read_int32) || StageMode::Normal
+          when 7 then upstream << UpstreamShuffleSource.from_proto(r.read_bytes)
+          when 8 then partial_sch = r.read_bytes
           when 9
             assigned_files << r.read_string
             has_assigned_files = true
@@ -489,7 +489,7 @@ module Querious
               end
             end
             join_interval = IntervalBound.new(lcol, rcol, low, high)
-          else         r.skip(wt)
+          else r.skip(wt)
           end
         end
 
@@ -725,14 +725,14 @@ module Querious
         cancel = Flight::RequestContext.current.try(&.cancellation) || CancellationToken.new
         exec_with_assigned(assigned_files) do
           plan : LogicalPlan = if has_prefix?(raw, "substrait:")
-                                 decode_substrait_payload(raw[10..])
-                               elsif has_prefix?(raw, "sql:")
-                                 @session.sql(String.new(raw[4..])).build
-                               elsif has_prefix?(raw, "table:")
-                                 @session.table(String.new(raw[6..])).build
-                               else
-                                 @session.sql(String.new(raw)).build
-                               end
+            decode_substrait_payload(raw[10..])
+          elsif has_prefix?(raw, "sql:")
+            @session.sql(String.new(raw[4..])).build
+          elsif has_prefix?(raw, "table:")
+            @session.table(String.new(raw[6..])).build
+          else
+            @session.sql(String.new(raw)).build
+          end
 
           plan = bind_assigned_files(plan, assigned_files) if assigned_files
           @session.execute_stream(plan, cancel)
@@ -2232,14 +2232,14 @@ module Querious
         leg_headers = build_headers(tenant_id: tenant_id, headers: headers)
 
         logical_plan : LogicalPlan = case query
-                                     when LogicalPlan
-                                       query
-                                     when LogicalPlanBuilder
-                                       query.build
-                                     else
-                                       plan_sess = session || build_schema_session(target_workers, pool, leg_headers)
-                                       plan_sess.sql(query).build
-                                     end
+        when LogicalPlan
+          query
+        when LogicalPlanBuilder
+          query.build
+        else
+          plan_sess = session || build_schema_session(target_workers, pool, leg_headers)
+          plan_sess.sql(query).build
+        end
 
         dist_plan = @planner.plan(logical_plan)
         warnings = [] of DistributedWarning
@@ -2878,11 +2878,11 @@ module Querious
           # 3. Rewrite join right side to scan the broadcast table on each worker
           bcast_scan = Plan::TableScan.new(bcast_name, SchemaOnlyTable.new(right_plan.schema))
           worker_join : LogicalPlan = if j = dist_plan.join_node
-                                        Plan::Join.new(left_plan, bcast_scan, j.on, j.join_type, j.interval, j.right_suffix)
-                                      else
-                                        cj = dist_plan.cross_join_node.not_nil!
-                                        Plan::CrossJoin.new(left_plan, bcast_scan, cj.right_suffix)
-                                      end
+            Plan::Join.new(left_plan, bcast_scan, j.on, j.join_type, j.interval, j.right_suffix)
+          else
+            cj = dist_plan.cross_join_node.not_nil!
+            Plan::CrossJoin.new(left_plan, bcast_scan, cj.right_suffix)
+          end
 
           sources = build_worker_substrait_sources(worker_join, healthy_workers, worker_splits)
           exchange = FlightExchangeExec.new(
