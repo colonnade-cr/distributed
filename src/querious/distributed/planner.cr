@@ -383,19 +383,28 @@ module Querious
         plan(session.sql(sql).build)
       end
 
+      private MASK_AGG      =  1_u8
+      private MASK_LIMIT    =  2_u8
+      private MASK_SORT     =  4_u8
+      private MASK_JOIN     =  8_u8
+      private MASK_SETOP    = 16_u8
+      private MASK_WINDOW   = 32_u8
+      private MASK_DISTINCT = 64_u8
+
       def plan(logical_plan : LogicalPlan) : DistributedPlan
         optimized = @optimizer.optimize(logical_plan)
         pushed_filters, pushed_projections = collect_scan_pushdowns(optimized)
+        spine_mask = scan_spine_mask(optimized)
 
         # 1. Check for a splittable Aggregate over a pushable leaf subtree
-        if split = find_aggregate_split(optimized)
+        if (spine_mask & MASK_AGG) != 0_u8 && (split = find_aggregate_split(optimized))
           ancestors, agg = split
           placeholder = Plan::TableScan.new(
             DistributedPlan::STAGE_PLACEHOLDER_NAME,
             PlaceholderStageTable.new(agg.schema)
           )
           coord_post = rebuild_ancestors(ancestors, placeholder)
-          hash_keys = (0...agg.group_exprs.size).to_a
+          hash_keys = Array(Int32).new(agg.group_exprs.size) { |i| i }
 
           return DistributedPlan.new(
             original_plan: logical_plan,
@@ -412,7 +421,7 @@ module Querious
         end
 
         # 2. Check for Top-N (Limit(skip, fetch) -> [Projection] -> Sort -> pushable child)
-        if topn = find_topn_split(optimized)
+        if (spine_mask & (MASK_LIMIT | MASK_SORT)) == (MASK_LIMIT | MASK_SORT) && (topn = find_topn_split(optimized))
           ancestors_above_limit, limit_node, middle_proj, sort_node = topn
           local_k = limit_node.skip + limit_node.fetch.not_nil!
           worker_topn = Plan::Limit.new(sort_node, 0_i64, local_k)
@@ -445,12 +454,14 @@ module Querious
         end
 
         # 3. Check for Join / CrossJoin (BroadcastHashJoin vs PartitionedHashJoin)
-        if jsplit = find_join_split(optimized)
+        if (spine_mask & MASK_JOIN) != 0_u8 && (jsplit = find_join_split(optimized))
           ancestors, join_or_cross = jsplit
           case join_or_cross
           when Plan::Join
-            left_keys = join_or_cross.on.map { |lk, _| join_or_cross.left.schema.index_of(lk) }
-            right_keys = join_or_cross.on.map { |_, rk| join_or_cross.right.schema.index_of(rk) }
+            left_sch = join_or_cross.left.schema
+            right_sch = join_or_cross.right.schema
+            left_keys = Array(Int32).new(join_or_cross.on.size) { |idx| left_sch.index_of(join_or_cross.on[idx][0]) }
+            right_keys = Array(Int32).new(join_or_cross.on.size) { |idx| right_sch.index_of(join_or_cross.on[idx][1]) }
 
             can_broadcast = join_or_cross.interval.nil? && (
               join_or_cross.join_type.inner? ||
@@ -505,7 +516,7 @@ module Querious
         end
 
         # 4. Check for SetOp (UNION / UNION ALL / INTERSECT / EXCEPT)
-        if ssplit = find_set_op_split(optimized)
+        if (spine_mask & MASK_SETOP) != 0_u8 && (ssplit = find_set_op_split(optimized))
           ancestors, set_op = ssplit
           placeholder = Plan::TableScan.new(
             DistributedPlan::STAGE_PLACEHOLDER_NAME,
@@ -529,7 +540,7 @@ module Querious
         end
 
         # 5. Check for Window (`ROW_NUMBER`, `RANK`, `SUM/AVG/... OVER (...)`)
-        if wsplit = find_window_split(optimized)
+        if (spine_mask & MASK_WINDOW) != 0_u8 && (wsplit = find_window_split(optimized))
           ancestors, win_node = wsplit
           part_keys = extract_window_partition_keys(win_node)
 
@@ -541,7 +552,7 @@ module Querious
             DistributedPlan::STAGE_PLACEHOLDER_NAME,
             PlaceholderStageTable.new(worker_input.schema)
           )
-          coord_win = Plan::Window.new(placeholder, win_node.window_exprs)
+          coord_win = win_node.with_input_preserving_schema(placeholder)
           coord_post = rebuild_ancestors(ancestors, coord_win)
 
           return DistributedPlan.new(
@@ -559,7 +570,7 @@ module Querious
         end
 
         # 6. Check for Distinct -> pushable child
-        if dist = find_distinct_split(optimized)
+        if (spine_mask & MASK_DISTINCT) != 0_u8 && (dist = find_distinct_split(optimized))
           ancestors, distinct_node = dist
           placeholder = Plan::TableScan.new(
             DistributedPlan::STAGE_PLACEHOLDER_NAME,
@@ -581,7 +592,7 @@ module Querious
         end
 
         # 7. Check for GlobalSort (unbounded ORDER BY without LIMIT)
-        if gsort = find_global_sort_split(optimized)
+        if (spine_mask & MASK_SORT) != 0_u8 && (gsort = find_global_sort_split(optimized))
           ancestors, sort_node = gsort
           placeholder = Plan::TableScan.new(
             DistributedPlan::STAGE_PLACEHOLDER_NAME,
@@ -604,7 +615,7 @@ module Querious
         end
 
         # 8. Check for GlobalLimit (LIMIT K / OFFSET without ORDER BY)
-        if glim = find_global_limit_split(optimized)
+        if (spine_mask & MASK_LIMIT) != 0_u8 && (glim = find_global_limit_split(optimized))
           ancestors, lim_node = glim
           worker_plan : LogicalPlan = if f = lim_node.fetch
                                         Plan::Limit.new(lim_node.input, 0_i64, lim_node.skip + f)
@@ -651,6 +662,43 @@ module Querious
         )
       end
 
+      private def scan_spine_mask(root : LogicalPlan) : UInt8
+        mask = 0_u8
+        cur : LogicalPlan = root
+        loop do
+          case cur
+          when Plan::Aggregate
+            mask |= MASK_AGG
+            cur = cur.input
+          when Plan::Limit
+            mask |= MASK_LIMIT
+            cur = cur.input
+          when Plan::Sort
+            mask |= MASK_SORT
+            cur = cur.input
+          when Plan::Window
+            mask |= MASK_WINDOW
+            cur = cur.input
+          when Plan::Distinct
+            mask |= MASK_DISTINCT
+            cur = cur.input
+          when Plan::Projection
+            cur = cur.input
+          when Plan::Filter
+            cur = cur.input
+          when Plan::Join, Plan::CrossJoin
+            mask |= MASK_JOIN
+            break
+          when Plan::SetOp
+            mask |= MASK_SETOP
+            break
+          else
+            break
+          end
+        end
+        mask
+      end
+
       # Walks down the unary spine looking for a `Plan::Aggregate` that can be
       # split into Partial (worker) -> Final (coordinator/reduce).
       private def find_aggregate_split(root : LogicalPlan) : {Array(LogicalPlan), Plan::Aggregate}?
@@ -663,9 +711,12 @@ module Querious
               return {ancestors, cur}
             end
             return nil
-          when Plan::Limit, Plan::Sort, Plan::Projection, Plan::Filter, Plan::Window, Plan::Distinct
-            ancestors << cur
-            cur = cur.children[0]
+          when Plan::Limit      then ancestors << cur; cur = cur.input
+          when Plan::Sort       then ancestors << cur; cur = cur.input
+          when Plan::Projection then ancestors << cur; cur = cur.input
+          when Plan::Filter     then ancestors << cur; cur = cur.input
+          when Plan::Window     then ancestors << cur; cur = cur.input
+          when Plan::Distinct   then ancestors << cur; cur = cur.input
           else
             return nil
           end
@@ -713,9 +764,13 @@ module Querious
               return {ancestors, cur}
             end
             return nil
-          when Plan::Limit, Plan::Sort, Plan::Projection, Plan::Filter, Plan::Aggregate, Plan::Window, Plan::Distinct
-            ancestors << cur
-            cur = cur.children[0]
+          when Plan::Limit      then ancestors << cur; cur = cur.input
+          when Plan::Sort       then ancestors << cur; cur = cur.input
+          when Plan::Projection then ancestors << cur; cur = cur.input
+          when Plan::Filter     then ancestors << cur; cur = cur.input
+          when Plan::Aggregate  then ancestors << cur; cur = cur.input
+          when Plan::Window     then ancestors << cur; cur = cur.input
+          when Plan::Distinct   then ancestors << cur; cur = cur.input
           else
             return nil
           end
@@ -730,9 +785,13 @@ module Querious
           case cur
           when Plan::SetOp
             return {ancestors, cur}
-          when Plan::Limit, Plan::Sort, Plan::Projection, Plan::Filter, Plan::Aggregate, Plan::Window, Plan::Distinct
-            ancestors << cur
-            cur = cur.children[0]
+          when Plan::Limit      then ancestors << cur; cur = cur.input
+          when Plan::Sort       then ancestors << cur; cur = cur.input
+          when Plan::Projection then ancestors << cur; cur = cur.input
+          when Plan::Filter     then ancestors << cur; cur = cur.input
+          when Plan::Aggregate  then ancestors << cur; cur = cur.input
+          when Plan::Window     then ancestors << cur; cur = cur.input
+          when Plan::Distinct   then ancestors << cur; cur = cur.input
           else
             return nil
           end
@@ -751,9 +810,11 @@ module Querious
             end
             ancestors << cur
             cur = cur.input
-          when Plan::Limit, Plan::Sort, Plan::Projection, Plan::Filter, Plan::Distinct
-            ancestors << cur
-            cur = cur.children[0]
+          when Plan::Limit      then ancestors << cur; cur = cur.input
+          when Plan::Sort       then ancestors << cur; cur = cur.input
+          when Plan::Projection then ancestors << cur; cur = cur.input
+          when Plan::Filter     then ancestors << cur; cur = cur.input
+          when Plan::Distinct   then ancestors << cur; cur = cur.input
           else
             return nil
           end
@@ -769,9 +830,9 @@ module Querious
           when Plan::Distinct
             return {ancestors, cur} if pushable_leaf_tree?(cur.input)
             return nil
-          when Plan::Limit, Plan::Sort, Plan::Projection
-            ancestors << cur
-            cur = cur.children[0]
+          when Plan::Limit      then ancestors << cur; cur = cur.input
+          when Plan::Sort       then ancestors << cur; cur = cur.input
+          when Plan::Projection then ancestors << cur; cur = cur.input
           else
             return nil
           end
@@ -787,9 +848,9 @@ module Querious
           when Plan::Sort
             return {ancestors, cur} if pushable_leaf_tree?(cur.input)
             return nil
-          when Plan::Limit, Plan::Projection, Plan::Filter
-            ancestors << cur
-            cur = cur.children[0]
+          when Plan::Limit      then ancestors << cur; cur = cur.input
+          when Plan::Projection then ancestors << cur; cur = cur.input
+          when Plan::Filter     then ancestors << cur; cur = cur.input
           else
             return nil
           end
@@ -805,9 +866,8 @@ module Querious
           when Plan::Limit
             return {ancestors, cur} if pushable_leaf_tree?(cur.input)
             return nil
-          when Plan::Projection, Plan::Filter
-            ancestors << cur
-            cur = cur.children[0]
+          when Plan::Projection then ancestors << cur; cur = cur.input
+          when Plan::Filter     then ancestors << cur; cur = cur.input
           else
             return nil
           end
@@ -851,6 +911,28 @@ module Querious
       # small table name like `resources`/`scopes`/`series` or by `TableStatistics`
       # within `broadcast_threshold_bytes` and `broadcast_threshold_rows`).
       private def small_broadcast_candidate?(node : LogicalPlan) : Bool
+        # Fast path for single-scan unary leaf subtrees (the common case for joins)
+        cur = node
+        loop do
+          case cur
+          when Plan::TableScan
+            return true if @broadcast_tables.includes?(unqualified_table_name(cur.table_name))
+            stats = cur.provider.statistics
+            return false if stats.nil? || (stats.row_count.nil? && stats.total_byte_size.nil?)
+            total_rows = stats.row_count || 0_i64
+            total_bytes = stats.total_byte_size || 0_i64
+            return total_bytes <= @broadcast_threshold_bytes && total_rows <= @broadcast_threshold_rows
+          when Plan::Filter
+            cur = cur.input
+          when Plan::Projection
+            cur = cur.input
+          when Plan::Limit
+            cur = cur.input
+          else
+            break
+          end
+        end
+
         scans = [] of Plan::TableScan
         collect_table_scans(node, scans)
         return false if scans.empty?
@@ -886,14 +968,41 @@ module Querious
       private def unqualified_table_name(name : String) : String
         dot = name.rindex('.')
         base = dot ? name[(dot + 1)..] : name
-        base.downcase
+        has_upper = false
+        base.each_byte do |b|
+          if b >= 'A'.ord && b <= 'Z'.ord
+            has_upper = true
+            break
+          end
+        end
+        has_upper ? base.downcase : base
       end
 
       private def collect_table_scans(node : LogicalPlan, out_scans : Array(Plan::TableScan)) : Nil
-        if node.is_a?(Plan::TableScan)
+        case node
+        when Plan::TableScan
           out_scans << node
+        when Plan::EmptyRelation
+          return
+        when Plan::Projection     then collect_table_scans(node.input, out_scans)
+        when Plan::Filter         then collect_table_scans(node.input, out_scans)
+        when Plan::Limit          then collect_table_scans(node.input, out_scans)
+        when Plan::Sort           then collect_table_scans(node.input, out_scans)
+        when Plan::Aggregate      then collect_table_scans(node.input, out_scans)
+        when Plan::Window         then collect_table_scans(node.input, out_scans)
+        when Plan::Distinct       then collect_table_scans(node.input, out_scans)
+        when Plan::Join
+          collect_table_scans(node.left, out_scans)
+          collect_table_scans(node.right, out_scans)
+        when Plan::CrossJoin
+          collect_table_scans(node.left, out_scans)
+          collect_table_scans(node.right, out_scans)
+        when Plan::SetOp
+          collect_table_scans(node.left, out_scans)
+          collect_table_scans(node.right, out_scans)
+        else
+          node.children.each { |c| collect_table_scans(c, out_scans) }
         end
-        node.children.each { |c| collect_table_scans(c, out_scans) }
       end
 
       private def split_pushable_subtree(root : LogicalPlan) : {Array(LogicalPlan), LogicalPlan}
@@ -912,22 +1021,37 @@ module Querious
       # Returns true if the subtree contains only row-local pushable operators
       # (`TableScan`, `Filter`, `Projection`, `EmptyRelation`).
       private def pushable_leaf_tree?(node : LogicalPlan) : Bool
-        case node
-        when Plan::TableScan, Plan::EmptyRelation
-          true
-        when Plan::Filter
-          pushable_leaf_tree?(node.input)
-        when Plan::Projection
-          pushable_leaf_tree?(node.input)
-        else
-          false
+        cur = node
+        loop do
+          case cur
+          when Plan::TableScan, Plan::EmptyRelation
+            return true
+          when Plan::Filter
+            cur = cur.input
+          when Plan::Projection
+            cur = cur.input
+          else
+            return false
+          end
         end
       end
 
       private def rebuild_ancestors(ancestors : Array(LogicalPlan), base : LogicalPlan) : LogicalPlan
         cur = base
         ancestors.reverse_each do |anc|
-          cur = anc.with_new_children([cur] of LogicalPlan)
+          cur = case anc
+                when Plan::Projection      then anc.with_input_preserving_schema(cur)
+                when Plan::Filter          then anc.with_input_preserving_schema(cur)
+                when Plan::Limit           then Plan::Limit.new(cur, anc.skip, anc.fetch)
+                when Plan::Sort            then Plan::Sort.new(cur, anc.exprs)
+                when Plan::Aggregate       then anc.with_input_preserving_schema(cur)
+                when Plan::Window          then anc.with_input_preserving_schema(cur)
+                when Plan::Distinct        then Plan::Distinct.new(cur)
+                when Plan::WatermarkAssign then Plan::WatermarkAssign.new(cur, anc.column, anc.max_out_of_orderness_ns)
+                when Plan::Unnest          then Plan::Unnest.new(cur, anc.column_name, anc.output_name)
+                when Plan::SharedCte       then Plan::SharedCte.new(anc.name, cur, anc.cte_id, anc.consumer_count)
+                else                            anc.with_new_children([cur] of LogicalPlan)
+                end
         end
         cur
       end
@@ -946,12 +1070,43 @@ module Querious
       ) : Nil
         case node
         when Plan::TableScan
-          filters.concat(node.filters)
+          filters.concat(node.filters) unless node.filters.empty?
           projections[node.table_name] = node.projection
+        when Plan::EmptyRelation
+          return
         when Plan::Filter
           filters << node.predicate
+          visit_pushdowns(node.input, filters, projections)
+        when Plan::Projection
+          visit_pushdowns(node.input, filters, projections)
+        when Plan::Limit
+          visit_pushdowns(node.input, filters, projections)
+        when Plan::Sort
+          visit_pushdowns(node.input, filters, projections)
+        when Plan::Aggregate
+          visit_pushdowns(node.input, filters, projections)
+        when Plan::Window
+          visit_pushdowns(node.input, filters, projections)
+        when Plan::Distinct
+          visit_pushdowns(node.input, filters, projections)
+        when Plan::WatermarkAssign
+          visit_pushdowns(node.input, filters, projections)
+        when Plan::Unnest
+          visit_pushdowns(node.input, filters, projections)
+        when Plan::SharedCte
+          visit_pushdowns(node.input, filters, projections)
+        when Plan::Join
+          visit_pushdowns(node.left, filters, projections)
+          visit_pushdowns(node.right, filters, projections)
+        when Plan::CrossJoin
+          visit_pushdowns(node.left, filters, projections)
+          visit_pushdowns(node.right, filters, projections)
+        when Plan::SetOp
+          visit_pushdowns(node.left, filters, projections)
+          visit_pushdowns(node.right, filters, projections)
+        else
+          node.children.each { |c| visit_pushdowns(c, filters, projections) }
         end
-        node.children.each { |c| visit_pushdowns(c, filters, projections) }
       end
     end
   end

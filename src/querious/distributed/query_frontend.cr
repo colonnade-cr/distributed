@@ -55,6 +55,7 @@ module Querious
       getter bucket_end_ns : Int64
       getter time_column : String
       getter? include_cold : Bool
+      @cached_hash : UInt64
 
       def initialize(
         @tenant_id : String,
@@ -64,6 +65,38 @@ module Querious
         @time_column : String = "ts",
         @include_cold : Bool = false,
       )
+        h = @normalized_query_hash
+        h = (h ^ @bucket_start_ns.to_u64!) &* 0x9E3779B97F4A7C15_u64
+        h = (h ^ @bucket_end_ns.to_u64!) &* 0xBF58476D1CE4E5B9_u64
+        h = (h ^ (@include_cold ? 1_u64 : 0_u64)) &* 0x94D049BB133111EB_u64
+        @tenant_id.each_byte do |b|
+          h ^= b.to_u64
+          h &*= 0x100000001b3_u64
+        end
+        h ^= 0xFF_u64
+        @time_column.each_byte do |b|
+          h ^= b.to_u64
+          h &*= 0x100000001b3_u64
+        end
+        @cached_hash = h ^ (h >> 31)
+      end
+
+      def ==(other : QueryCacheKey) : Bool
+        @cached_hash == other.cached_hash_value &&
+          @normalized_query_hash == other.normalized_query_hash &&
+          @bucket_start_ns == other.bucket_start_ns &&
+          @bucket_end_ns == other.bucket_end_ns &&
+          @include_cold == other.include_cold? &&
+          @tenant_id == other.tenant_id &&
+          @time_column == other.time_column
+      end
+
+      protected def cached_hash_value : UInt64
+        @cached_hash
+      end
+
+      def hash(hasher)
+        @cached_hash.hash(hasher)
       end
     end
 
@@ -75,11 +108,15 @@ module Querious
       DEFAULT_CACHE_SAFETY_LAG = 5.minutes
 
       private class CacheEntry
+        getter key : QueryCacheKey
         getter schema : Columnar::Schema
         getter batches : Array(Columnar::RecordBatch)
         getter byte_size : Int64
+        property prev : CacheEntry? = nil
+        property next : CacheEntry? = nil
 
         def initialize(
+          @key : QueryCacheKey,
           @schema : Columnar::Schema,
           @batches : Array(Columnar::RecordBatch),
           @byte_size : Int64,
@@ -97,6 +134,8 @@ module Querious
 
       @mutex = Mutex.new
       @entries = {} of QueryCacheKey => CacheEntry
+      @lru_head : CacheEntry? = nil
+      @lru_tail : CacheEntry? = nil
       @current_bytes : Int64 = 0_i64
       @hits = Atomic(Int64).new(0_i64)
       @misses = Atomic(Int64).new(0_i64)
@@ -111,19 +150,19 @@ module Querious
       end
 
       def hit_count : Int64
-        @hits.get
+        @hits.get(:relaxed)
       end
 
       def miss_count : Int64
-        @misses.get
+        @misses.get(:relaxed)
       end
 
       def eviction_count : Int64
-        @evictions.get
+        @evictions.get(:relaxed)
       end
 
       def skipped_mutable_count : Int64
-        @skipped_mutable.get
+        @skipped_mutable.get(:relaxed)
       end
 
       def entry_count : Int32
@@ -135,8 +174,8 @@ module Querious
       end
 
       def hit_rate : Float64
-        h = @hits.get
-        total = h + @misses.get
+        h = @hits.get(:relaxed)
+        total = h + @misses.get(:relaxed)
         total == 0_i64 ? 0.0 : h.to_f64 / total.to_f64
       end
 
@@ -146,23 +185,31 @@ module Querious
         bucket_end_ns < (now_ns - lag_ns)
       end
 
-      # Looks up `key` in the LRU cache. On hit, promotes `key` to MRU and
+      # Looks up `key` in the LRU cache. On hit, promotes `key` to MRU in O(1)
+      # via intrusive doubly-linked list (no hash deletion/reinsertion) and
       # returns `{schema, retained_batches}` owned by caller (caller must `#release`).
       def get(key : QueryCacheKey) : {Columnar::Schema, Array(Columnar::RecordBatch)}?
         result = @mutex.synchronize do
-          if entry = @entries.delete(key)
-            # Re-insert at tail (most recently used)
-            @entries[key] = entry
-            {entry.schema, entry.batches.map(&.retain)}
+          if entry = @entries[key]?
+            move_to_tail_locked(entry)
+            src = entry.batches
+            n = src.size
+            retained = Array(Columnar::RecordBatch).new(n)
+            i = 0
+            while i < n
+              retained << src.unsafe_fetch(i).retain
+              i += 1
+            end
+            {entry.schema, retained}
           else
             nil
           end
         end
 
         if result
-          @hits.add(1_i64)
+          @hits.add(1_i64, :relaxed)
         else
-          @misses.add(1_i64)
+          @misses.add(1_i64, :relaxed)
         end
         result
       end
@@ -178,7 +225,7 @@ module Querious
         now_ns : Int64 = Time.utc.to_unix_ns.to_i64,
       ) : Bool
         unless cacheable?(key.bucket_end_ns, now_ns)
-          @skipped_mutable.add(1_i64)
+          @skipped_mutable.add(1_i64, :relaxed)
           return false
         end
 
@@ -195,18 +242,22 @@ module Querious
         begin
           @mutex.synchronize do
             if old = @entries.delete(key)
+              unlink_locked(old)
               @current_bytes -= old.byte_size
               evicted_list << old
             end
 
-            while (@current_bytes + effective_bytes) > @max_bytes && !@entries.empty?
-              _, oldest = @entries.shift
+            while (@current_bytes + effective_bytes) > @max_bytes && (oldest = @lru_head)
+              unlink_locked(oldest)
+              @entries.delete(oldest.key)
               @current_bytes -= oldest.byte_size
-              @evictions.add(1_i64)
+              @evictions.add(1_i64, :relaxed)
               evicted_list << oldest
             end
 
-            @entries[key] = CacheEntry.new(schema, retained, effective_bytes)
+            new_entry = CacheEntry.new(key, schema, retained, effective_bytes)
+            append_tail_locked(new_entry)
+            @entries[key] = new_entry
             @current_bytes += effective_bytes
           end
         rescue ex
@@ -224,14 +275,16 @@ module Querious
       def invalidate_tenant(tenant_id : String) : Int32
         evicted = [] of CacheEntry
         @mutex.synchronize do
-          @entries.reject! do |key, entry|
-            if key.tenant_id == tenant_id
-              @current_bytes -= entry.byte_size
-              evicted << entry
-              true
-            else
-              false
+          cur = @lru_head
+          while cur
+            nxt = cur.next
+            if cur.key.tenant_id == tenant_id
+              unlink_locked(cur)
+              @entries.delete(cur.key)
+              @current_bytes -= cur.byte_size
+              evicted << cur
             end
+            cur = nxt
           end
         end
         evicted.each(&.release)
@@ -243,6 +296,8 @@ module Querious
         evicted = @mutex.synchronize do
           list = @entries.values
           @entries.clear
+          @lru_head = nil
+          @lru_tail = nil
           @current_bytes = 0_i64
           list
         end
@@ -251,6 +306,40 @@ module Querious
 
       def close : Nil
         clear
+      end
+
+      private def append_tail_locked(entry : CacheEntry) : Nil
+        entry.prev = @lru_tail
+        entry.next = nil
+        if tail = @lru_tail
+          tail.next = entry
+        else
+          @lru_head = entry
+        end
+        @lru_tail = entry
+      end
+
+      private def unlink_locked(entry : CacheEntry) : Nil
+        prev_e = entry.prev
+        next_e = entry.next
+        if prev_e
+          prev_e.next = next_e
+        else
+          @lru_head = next_e
+        end
+        if next_e
+          next_e.prev = prev_e
+        else
+          @lru_tail = prev_e
+        end
+        entry.prev = nil
+        entry.next = nil
+      end
+
+      private def move_to_tail_locked(entry : CacheEntry) : Nil
+        return if entry.same?(@lru_tail)
+        unlink_locked(entry)
+        append_tail_locked(entry)
       end
     end
 
