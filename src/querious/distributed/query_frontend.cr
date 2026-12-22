@@ -1,3 +1,5 @@
+require "sync"
+require "wait_group"
 require "./distributed"
 
 module Querious
@@ -109,16 +111,16 @@ module Querious
 
       private class CacheEntry
         getter key : QueryCacheKey
-        getter schema : Columnar::Schema
-        getter batches : Array(Columnar::RecordBatch)
+        getter schema : Arrow::Schema
+        getter batches : Array(Arrow::RecordBatch)
         getter byte_size : Int64
         property prev : CacheEntry? = nil
         property next : CacheEntry? = nil
 
         def initialize(
           @key : QueryCacheKey,
-          @schema : Columnar::Schema,
-          @batches : Array(Columnar::RecordBatch),
+          @schema : Arrow::Schema,
+          @batches : Array(Arrow::RecordBatch),
           @byte_size : Int64,
         )
         end
@@ -132,7 +134,7 @@ module Querious
       getter max_bytes : Int64
       getter cache_safety_lag : Time::Span
 
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @entries = {} of QueryCacheKey => CacheEntry
       @lru_head : CacheEntry? = nil
       @lru_tail : CacheEntry? = nil
@@ -188,13 +190,13 @@ module Querious
       # Looks up `key` in the LRU cache. On hit, promotes `key` to MRU in O(1)
       # via intrusive doubly-linked list (no hash deletion/reinsertion) and
       # returns `{schema, retained_batches}` owned by caller (caller must `#release`).
-      def get(key : QueryCacheKey) : {Columnar::Schema, Array(Columnar::RecordBatch)}?
+      def get(key : QueryCacheKey) : {Arrow::Schema, Array(Arrow::RecordBatch)}?
         result = @mutex.synchronize do
           if entry = @entries[key]?
             move_to_tail_locked(entry)
             src = entry.batches
             n = src.size
-            retained = Array(Columnar::RecordBatch).new(n)
+            retained = Array(Arrow::RecordBatch).new(n)
             i = 0
             while i < n
               retained << src.unsafe_fetch(i).retain
@@ -220,8 +222,8 @@ module Querious
       # Does NOT take ownership of the caller's references.
       def put(
         key : QueryCacheKey,
-        schema : Columnar::Schema,
-        batches : Array(Columnar::RecordBatch),
+        schema : Arrow::Schema,
+        batches : Array(Arrow::RecordBatch),
         now_ns : Int64 = Time.utc.to_unix_ns.to_i64,
       ) : Bool
         unless cacheable?(key.bucket_end_ns, now_ns)
@@ -345,8 +347,8 @@ module Querious
 
     # Result returned by `QueryFrontend#execute_time_range`.
     class FrontendQueryResult
-      getter schema : Columnar::Schema
-      getter batches : Array(Columnar::RecordBatch)
+      getter schema : Arrow::Schema
+      getter batches : Array(Arrow::RecordBatch)
       getter warnings : Array(DistributedWarning)
       getter windows : Array(TimeWindow)
       getter cache_hits : Int32
@@ -355,8 +357,8 @@ module Querious
       @released = Atomic(Bool).new(false)
 
       def initialize(
-        @schema : Columnar::Schema,
-        @batches : Array(Columnar::RecordBatch),
+        @schema : Arrow::Schema,
+        @batches : Array(Arrow::RecordBatch),
         @warnings : Array(DistributedWarning),
         @windows : Array(TimeWindow),
         @cache_hits : Int32,
@@ -506,7 +508,7 @@ module Querious
         end_ns : Int64,
         time_column : String = "ts",
         tenant_id : String = "default",
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         split_interval : Time::Span = @split_interval,
         now_ns : Int64 = Time.utc.to_unix_ns.to_i64,
         include_cold : Bool = false,
@@ -529,7 +531,7 @@ module Querious
         if windows.empty?
           return FrontendQueryResult.new(
             template_dist.output_schema,
-            [] of Columnar::RecordBatch,
+            [] of Arrow::RecordBatch,
             [] of DistributedWarning,
             windows,
             0,
@@ -598,10 +600,10 @@ module Querious
         sem = Channel(Nil).new(@max_parallel_splits)
         @max_parallel_splits.times { sem.send(nil) }
 
-        slot_results = Array({Columnar::Schema?, Array(Columnar::RecordBatch), Array(DistributedWarning), Bool, Exception?}).new(windows.size) do
-          {nil, [] of Columnar::RecordBatch, [] of DistributedWarning, false, nil}
+        slot_results = Array({Arrow::Schema?, Array(Arrow::RecordBatch), Array(DistributedWarning), Bool, Exception?}).new(windows.size) do
+          {nil, [] of Arrow::RecordBatch, [] of DistributedWarning, false, nil}
         end
-        done = Channel(Nil).new(windows.size)
+        wg = WaitGroup.new
 
         windows.each_with_index do |win, idx|
           cache_key = QueryCacheKey.new(
@@ -616,10 +618,10 @@ module Querious
           # Fast synchronous cache lookup before spawning a fiber
           if cached = @cache.get(cache_key)
             slot_results[idx] = {cached[0], cached[1], [] of DistributedWarning, true, nil}
-            done.send(nil)
             next
           end
 
+          wg.add(1)
           @coordinator.execution_context.spawn do
             sem.receive
             begin
@@ -673,21 +675,21 @@ module Querious
                 slot_results[idx] = {out_schema, out_batches, out_warns, false, nil}
               end
             rescue ex
-              slot_results[idx] = {nil, [] of Columnar::RecordBatch, [] of DistributedWarning, false, ex}
+              slot_results[idx] = {nil, [] of Arrow::RecordBatch, [] of DistributedWarning, false, ex}
             ensure
               sem.send(nil)
-              done.send(nil)
+              wg.done
             end
           end
         end
 
-        windows.size.times { done.receive }
+        wg.wait
 
         # Check for errors and aggregate all sub-window batches
         first_err : Exception? = nil
-        all_batches = [] of Columnar::RecordBatch
+        all_batches = [] of Arrow::RecordBatch
         all_warnings = [] of DistributedWarning
-        sub_schema : Columnar::Schema? = nil
+        sub_schema : Arrow::Schema? = nil
         hits = 0
         misses = 0
 
@@ -730,10 +732,10 @@ module Querious
 
       private def merge_subwindow_batches(
         dist_plan : DistributedPlan,
-        sub_schema : Columnar::Schema?,
-        sub_batches : Array(Columnar::RecordBatch),
-        pool : Columnar::MemoryPool,
-      ) : Array(Columnar::RecordBatch)
+        sub_schema : Arrow::Schema?,
+        sub_batches : Array(Arrow::RecordBatch),
+        pool : Arrow::MemoryPool,
+      ) : Array(Arrow::RecordBatch)
         case dist_plan.stage_kind
         when DistributedStageKind::PartialFinalAggregate
           begin
@@ -763,7 +765,7 @@ module Querious
         end
       end
 
-      private def run_merge_plan(bound_plan : LogicalPlan, pool : Columnar::MemoryPool) : Array(Columnar::RecordBatch)
+      private def run_merge_plan(bound_plan : LogicalPlan, pool : Arrow::MemoryPool) : Array(Arrow::RecordBatch)
         runtime = RuntimeEnv.new(memory_pool: pool, execution_context: @coordinator.execution_context)
         sess = Session.new(runtime)
         phys = sess.planner.create_physical_plan(bound_plan, runtime, sess.config)
@@ -776,7 +778,7 @@ module Querious
       end
 
       private def discover_session(
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         tenant_id : String,
         headers : Hash(String, String)?,
         include_cold : Bool,
@@ -803,7 +805,7 @@ module Querious
             flights.each do |fi|
               next if fi.descriptor.path.empty?
               tname = fi.descriptor.path.join(".")
-              sch = Flight::WireCodec.decode_schema(fi.schema_bytes)
+              sch = Arrow::Flight::WireCodec.decode_schema(fi.schema_bytes)
               sess.register_table(tname, SchemaOnlyTable.new(sch))
             end
             return sess

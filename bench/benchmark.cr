@@ -93,23 +93,23 @@ module DistributedBench
   def self.run : Nil
     json_mode = ARGV.includes?("--json")
     results = [] of BenchResult
-    pool = Querious::Columnar::MemoryPool.new
+    pool = Arrow::MemoryPool.new
 
-    events_schema = Querious::Columnar::Schema.new([
-      Querious::Columnar::Field.new("tenant_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-      Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
-      Querious::Columnar::Field.new("order_id", Querious::Columnar::DataType.int64, nullable: false),
-      Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-      Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
-      Querious::Columnar::Field.new("unused_blob", Querious::Columnar::DataType.utf8_view, nullable: false),
+    events_schema = Arrow::Schema.new([
+      Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("order_id", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
+      Arrow::Field.new("unused_blob", Arrow::DataType.utf8_view, nullable: false),
     ])
-    resources_schema = Querious::Columnar::Schema.new([
-      Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-      Querious::Columnar::Field.new("tier", Querious::Columnar::DataType.utf8_view, nullable: false),
+    resources_schema = Arrow::Schema.new([
+      Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("tier", Arrow::DataType.utf8_view, nullable: false),
     ])
-    shipments_schema = Querious::Columnar::Schema.new([
-      Querious::Columnar::Field.new("order_id", Querious::Columnar::DataType.int64, nullable: false),
-      Querious::Columnar::Field.new("carrier", Querious::Columnar::DataType.utf8_view, nullable: false),
+    shipments_schema = Arrow::Schema.new([
+      Arrow::Field.new("order_id", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("carrier", Arrow::DataType.utf8_view, nullable: false),
     ])
 
     session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
@@ -150,14 +150,14 @@ module DistributedBench
     end
 
     # 2. QueryResultCache: 10k LRU lookups + retains
-    cache_schema = Querious::Columnar::Schema.new([
-      Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-      Querious::Columnar::Field.new("total", Querious::Columnar::DataType.float64, nullable: false),
+    cache_schema = Arrow::Schema.new([
+      Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("total", Arrow::DataType.float64, nullable: false),
     ])
-    seed_batch = Querious::Columnar::RecordBatch.new(cache_schema, [
-      Querious::Columnar::Utf8ViewArray.from_values(["us-east", "us-west", "eu-west", "ap-south"], pool: pool),
-      Querious::Columnar::Float64Array.from_values([100.5, 240.0, 88.25, 312.75], pool: pool),
-    ] of Querious::Columnar::ColumnArray)
+    seed_batch = Arrow::RecordBatch.new(cache_schema, [
+      Arrow::Utf8ViewArray.from_values(["us-east", "us-west", "eu-west", "ap-south"], pool: pool),
+      Arrow::Float64Array.from_values([100.5, 240.0, 88.25, 312.75], pool: pool),
+    ] of Arrow::ColumnArray)
 
     cache = Querious::Distributed::QueryResultCache.new(max_bytes: 64_i64 * 1024 * 1024)
     now_ns = Time.utc.to_unix_ns.to_i64

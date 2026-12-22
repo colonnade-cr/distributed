@@ -1,6 +1,8 @@
 require "base64"
 require "json"
-require "querious-flight"
+require "sync"
+require "wait_group"
+require "arrow-flight"
 require "querious-substrait"
 require "querious-cluster"
 require "querious-engine"
@@ -8,7 +10,7 @@ require "./planner"
 
 module Querious
   # Multi-stage distributed query execution engine layered over Querious's
-  # Apache Arrow Flight HTTP/2 gRPC transport (`Querious::Flight`),
+  # Apache Arrow Flight HTTP/2 gRPC transport (`Arrow::Flight`),
   # Substrait Protobuf plan serialization (`Querious::Substrait`), and
   # cluster gossip topology (`Querious::Cluster`).
   module Distributed
@@ -97,18 +99,18 @@ module Querious
     # Fiber-local context exposing the `assigned_files` split currently being
     # scanned by a `FlightWorkerService` RPC.
     module AssignedFilesContext
-      @@mutex = Mutex.new
+      @@mutex = Sync::RWLock.new
       @@by_fiber = {} of UInt64 => Array(String)
 
       def self.current : Array(String)?
         fid = Fiber.current.object_id
-        @@mutex.synchronize { @@by_fiber[fid]? }
+        @@mutex.read { @@by_fiber[fid]? }
       end
 
       def self.with_files(files : Array(String)?, &)
         return yield if files.nil?
         fid = Fiber.current.object_id
-        prev = @@mutex.synchronize do
+        prev = @@mutex.write do
           old = @@by_fiber[fid]?
           @@by_fiber[fid] = files
           old
@@ -116,7 +118,7 @@ module Querious
         begin
           yield
         ensure
-          @@mutex.synchronize do
+          @@mutex.write do
             if prev
               @@by_fiber[fid] = prev
             else
@@ -156,7 +158,7 @@ module Querious
       def initialize(@inner : SplitFilterableTable, @files : Array(String))
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @inner.schema
       end
 
@@ -188,15 +190,15 @@ module Querious
     class ShardedColdTable
       include SplitFilterableTable
 
-      getter schema : Columnar::Schema
-      getter file_batches : Hash(String, Array(Columnar::RecordBatch))
+      getter schema : Arrow::Schema
+      getter file_batches : Hash(String, Array(Arrow::RecordBatch))
 
-      @scan_mutex = Mutex.new
+      @scan_mutex = Sync::Mutex.new
       @scanned_files = [] of String
 
       def initialize(
-        @schema : Columnar::Schema,
-        @file_batches : Hash(String, Array(Columnar::RecordBatch)),
+        @schema : Arrow::Schema,
+        @file_batches : Hash(String, Array(Arrow::RecordBatch)),
       )
       end
 
@@ -233,7 +235,7 @@ module Querious
         filters : Array(LogicalExpr),
         fetch : Int64?,
       ) : ExecutionPlan
-        selected = [] of Columnar::RecordBatch
+        selected = [] of Arrow::RecordBatch
         matched_paths = [] of String
         files.each do |path|
           if bs = @file_batches[path]?
@@ -314,16 +316,16 @@ module Querious
     # output `Schema`, owned `RecordBatch`es, any partial-failure `warnings`, and
     # the `DistributedPlan` that was executed.
     class DistributedQueryResult
-      getter schema : Columnar::Schema
-      getter batches : Array(Columnar::RecordBatch)
+      getter schema : Arrow::Schema
+      getter batches : Array(Arrow::RecordBatch)
       getter warnings : Array(DistributedWarning)
       getter plan : DistributedPlan
 
       @released = Atomic(Bool).new(false)
 
       def initialize(
-        @schema : Columnar::Schema,
-        @batches : Array(Columnar::RecordBatch),
+        @schema : Arrow::Schema,
+        @batches : Array(Arrow::RecordBatch),
         @warnings : Array(DistributedWarning),
         @plan : DistributedPlan,
       )
@@ -515,21 +517,21 @@ module Querious
     # stage on a worker node, tracked with a monotonic timestamp for TTL cleanup
     # and reader refcounting so spill files are cleaned up safely on eviction.
     private class ShuffleStage
-      getter schema : Columnar::Schema
-      getter partitions : Array(Array(Columnar::RecordBatch))
+      getter schema : Arrow::Schema
+      getter partitions : Array(Array(Arrow::RecordBatch))
       getter spill_files : Array(Array(SpillFile))
       getter disk_manager : DiskManager?
       getter created_at : Time::Instant
       property last_accessed : Time::Instant
 
-      @state_mutex = Mutex.new
+      @state_mutex = Sync::Mutex.new
       @active_readers = 0
       @release_requested = false
       @released = false
 
       def initialize(
-        @schema : Columnar::Schema,
-        @partitions : Array(Array(Columnar::RecordBatch)),
+        @schema : Arrow::Schema,
+        @partitions : Array(Array(Arrow::RecordBatch)),
         @spill_files : Array(Array(SpillFile)) = Array(Array(SpillFile)).new(@partitions.size) { [] of SpillFile },
         @disk_manager : DiskManager? = nil,
         @created_at : Time::Instant = Time.instant,
@@ -621,7 +623,7 @@ module Querious
     #   `DoGet("substrait:...")`: executes a query directly (restricted to
     #   `assigned_files` when present) and streams batches live.
     class FlightWorkerService
-      include Flight::FlightService
+      include Arrow::Flight::FlightService
 
       DEFAULT_STAGE_TTL = 5.minutes
       BROADCAST_PREFIX  = "__broadcast_"
@@ -630,11 +632,11 @@ module Querious
       getter worker_id : String
       property location_uri : String
       getter stage_ttl : Time::Span
-      getter client_pool : Flight::FlightClientPool
+      getter client_pool : Arrow::Flight::FlightClientPool
       getter disk_manager : DiskManager?
       getter shuffle_memory_budget : Int64?
 
-      @shuffle_mutex = Mutex.new
+      @shuffle_mutex = Sync::Mutex.new
       @shuffle_stages = {} of String => ShuffleStage
       @ingested_tables = [] of MemoryTable
       @broadcast_tables = {} of String => MemoryTable
@@ -647,7 +649,7 @@ module Querious
         @worker_id : String = "worker-0",
         @location_uri : String = "grpc://127.0.0.1:8815",
         @stage_ttl : Time::Span = DEFAULT_STAGE_TTL,
-        client_pool : Flight::FlightClientPool? = nil,
+        client_pool : Arrow::Flight::FlightClientPool? = nil,
         @disk_manager : DiskManager? = nil,
         @shuffle_memory_budget : Int64? = nil,
       )
@@ -656,7 +658,7 @@ module Querious
           @client_pool = cp
           @owns_pool = false
         else
-          @client_pool = Flight::FlightClientPool.new
+          @client_pool = Arrow::Flight::FlightClientPool.new
           @owns_pool = true
         end
       end
@@ -669,7 +671,7 @@ module Querious
         @shuffle_spill_files_count.get
       end
 
-      def get_flight_info(descriptor : Flight::FlightDescriptor) : Flight::FlightInfo
+      def get_flight_info(descriptor : Arrow::Flight::FlightDescriptor) : Arrow::Flight::FlightInfo
         plan, ticket_bytes = case descriptor.type
                              when .cmd?
                                raw = descriptor.cmd
@@ -687,25 +689,25 @@ module Querious
                                raise Error.new("FlightDescriptor must specify CMD or PATH")
                              end
 
-        schema_bytes = Flight::WireCodec.encode_schema(plan.schema)
-        ep = Flight::FlightEndpoint.new(
-          Flight::Ticket.new(ticket_bytes),
-          [Flight::Location.new(@location_uri)]
+        schema_bytes = Arrow::Flight::WireCodec.encode_schema(plan.schema)
+        ep = Arrow::Flight::FlightEndpoint.new(
+          Arrow::Flight::Ticket.new(ticket_bytes),
+          [Arrow::Flight::Location.new(@location_uri)]
         )
-        Flight::FlightInfo.new(schema_bytes, descriptor, [ep])
+        Arrow::Flight::FlightInfo.new(schema_bytes, descriptor, [ep])
       end
 
-      def list_flights(criteria : Flight::Criteria) : Array(Flight::FlightInfo)
+      def list_flights(criteria : Arrow::Flight::Criteria) : Array(Arrow::Flight::FlightInfo)
         default_sch = @session.default_catalog.schema?(@session.default_schema_name)
-        return [] of Flight::FlightInfo unless default_sch
+        return [] of Arrow::Flight::FlightInfo unless default_sch
 
         default_sch.table_names.sort!.compact_map do |tname|
           next nil if tname.starts_with?(BROADCAST_PREFIX)
-          get_flight_info(Flight::FlightDescriptor.for_path([tname]))
+          get_flight_info(Arrow::Flight::FlightDescriptor.for_path([tname]))
         end
       end
 
-      def do_get(ticket : Flight::Ticket) : RecordBatchStream
+      def do_get(ticket : Arrow::Flight::Ticket) : RecordBatchStream
         raw = ticket.ticket
 
         assigned_files : Array(String)? = nil
@@ -722,7 +724,7 @@ module Querious
           return stream_shuffle_partition(String.new(raw[8..]))
         end
 
-        cancel = Flight::RequestContext.current.try(&.cancellation) || CancellationToken.new
+        cancel = Arrow::Flight::RequestContext.current.try(&.cancellation) || CancellationToken.new
         exec_with_assigned(assigned_files) do
           plan : LogicalPlan = if has_prefix?(raw, "substrait:")
             decode_substrait_payload(raw[10..])
@@ -740,10 +742,10 @@ module Querious
       end
 
       def do_put(
-        descriptor : Flight::FlightDescriptor,
-        schema : Columnar::Schema,
-        batches : Array(Columnar::RecordBatch),
-      ) : Flight::PutResult
+        descriptor : Arrow::Flight::FlightDescriptor,
+        schema : Arrow::Schema,
+        batches : Array(Arrow::RecordBatch),
+      ) : Arrow::Flight::PutResult
         table_name = descriptor.path.empty? ? "flight_put" : descriptor.path.join(".")
         total_rows = batches.sum(&.row_count).to_i64
         tbl = @session.register_batches(table_name, schema, batches)
@@ -757,13 +759,13 @@ module Querious
             @ingested_tables << tbl
           end
         end
-        Flight::PutResult.new("rows=#{total_rows}".to_slice)
+        Arrow::Flight::PutResult.new("rows=#{total_rows}".to_slice)
       end
 
-      def do_action(action : Flight::Action) : Array(Flight::ActionResult)
+      def do_action(action : Arrow::Flight::Action) : Array(Arrow::Flight::ActionResult)
         case action.type
         when "health"
-          [Flight::ActionResult.new("ok".to_slice)]
+          [Arrow::Flight::ActionResult.new("ok".to_slice)]
         when "execute_stage"
           execute_stage_action(action.body)
         when "clear_stage"
@@ -818,7 +820,7 @@ module Querious
         @client_pool.close if @owns_pool
       end
 
-      private def execute_stage_action(body : Bytes) : Array(Flight::ActionResult)
+      private def execute_stage_action(body : Bytes) : Array(Arrow::Flight::ActionResult)
         reap_expired_stages
         req = StageRequest.from_proto(body)
         raise Error.new("execute_stage requires a non-empty stage_id") if req.stage_id.empty?
@@ -835,7 +837,7 @@ module Querious
         plan = bind_assigned_files(plan, assigned) if assigned
 
         num_parts = Math.max(1, req.num_partitions)
-        buckets = Array(Array(Columnar::RecordBatch)).new(num_parts) { [] of Columnar::RecordBatch }
+        buckets = Array(Array(Arrow::RecordBatch)).new(num_parts) { [] of Arrow::RecordBatch }
         spill_buckets = Array(Array(SpillFile)).new(num_parts) { [] of SpillFile }
         pool = @session.memory_pool
         dm = @disk_manager
@@ -894,14 +896,14 @@ module Querious
           @shuffle_stages[req.stage_id] = stage
         end
 
-        [Flight::ActionResult.new(Flight::WireCodec.encode_schema(out_schema))]
+        [Arrow::Flight::ActionResult.new(Arrow::Flight::WireCodec.encode_schema(out_schema))]
       end
 
       private def spill_all_buckets!(
-        buckets : Array(Array(Columnar::RecordBatch)),
+        buckets : Array(Array(Arrow::RecordBatch)),
         spill_buckets : Array(Array(SpillFile)),
         dm : DiskManager,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
       ) : Nil
         buckets.each_with_index do |part, p_idx|
           next if part.empty?
@@ -979,7 +981,7 @@ module Querious
       end
 
       private def execute_stage_stream(req : StageRequest, plan : LogicalPlan) : RecordBatchStream
-        cancel = Flight::RequestContext.current.try(&.cancellation) || CancellationToken.new
+        cancel = Arrow::Flight::RequestContext.current.try(&.cancellation) || CancellationToken.new
         case req.stage_mode
         when StageMode::PartialAggregate
           agg, _ = extract_aggregate_root(plan)
@@ -993,9 +995,9 @@ module Querious
           agg, root_proj = extract_aggregate_root(plan)
           ps_bytes = req.partial_schema_bytes ||
                      raise Error.new("StageMode::FinalAggregate requires partial_schema_bytes")
-          partial_schema = Flight::WireCodec.decode_schema(ps_bytes)
+          partial_schema = Arrow::Flight::WireCodec.decode_schema(ps_bytes)
           sources = req.upstream_sources.map do |us|
-            {WorkerEndpoint.new(us.worker_id, us.host, us.port), Flight::Ticket.new(us.ticket)}
+            {WorkerEndpoint.new(us.worker_id, us.host, us.port), Arrow::Flight::Ticket.new(us.ticket)}
           end
           fwd_headers = forward_auth_headers
           exchange = FlightExchangeExec.new(
@@ -1017,15 +1019,15 @@ module Querious
                      raise Error.new("StageMode::PartitionedJoin requires partial_schema_bytes (left schema)")
           rs_bytes = req.right_schema_bytes ||
                      raise Error.new("StageMode::PartitionedJoin requires right_schema_bytes (right schema)")
-          left_schema = Flight::WireCodec.decode_schema(ls_bytes)
-          right_schema = Flight::WireCodec.decode_schema(rs_bytes)
+          left_schema = Arrow::Flight::WireCodec.decode_schema(ls_bytes)
+          right_schema = Arrow::Flight::WireCodec.decode_schema(rs_bytes)
           fwd_headers = forward_auth_headers
 
           left_sources = req.upstream_sources.map do |us|
-            {WorkerEndpoint.new(us.worker_id, us.host, us.port), Flight::Ticket.new(us.ticket)}
+            {WorkerEndpoint.new(us.worker_id, us.host, us.port), Arrow::Flight::Ticket.new(us.ticket)}
           end
           right_sources = req.right_upstream_sources.map do |us|
-            {WorkerEndpoint.new(us.worker_id, us.host, us.port), Flight::Ticket.new(us.ticket)}
+            {WorkerEndpoint.new(us.worker_id, us.host, us.port), Arrow::Flight::Ticket.new(us.ticket)}
           end
 
           left_ex = FlightExchangeExec.new(left_schema, left_sources, client_pool: @client_pool, headers: fwd_headers)
@@ -1062,10 +1064,10 @@ module Querious
           win = extract_window_root(plan)
           in_bytes = req.partial_schema_bytes ||
                      raise Error.new("StageMode::PartitionedWindow requires partial_schema_bytes (window input schema)")
-          in_schema = Flight::WireCodec.decode_schema(in_bytes)
+          in_schema = Arrow::Flight::WireCodec.decode_schema(in_bytes)
           fwd_headers = forward_auth_headers
           sources = req.upstream_sources.map do |us|
-            {WorkerEndpoint.new(us.worker_id, us.host, us.port), Flight::Ticket.new(us.ticket)}
+            {WorkerEndpoint.new(us.worker_id, us.host, us.port), Arrow::Flight::Ticket.new(us.ticket)}
           end
           exchange = FlightExchangeExec.new(in_schema, sources, client_pool: @client_pool, headers: fwd_headers)
           bound_scan = Plan::TableScan.new("__window_input", BoundExecutionTable.new(exchange))
@@ -1089,7 +1091,7 @@ module Querious
       end
 
       private def forward_auth_headers : Hash(String, String)?
-        req_ctx = Flight::RequestContext.current
+        req_ctx = Arrow::Flight::RequestContext.current
         return nil unless req_ctx
         out = {} of String => String
         if auth = req_ctx.headers["authorization"]?
@@ -1101,19 +1103,19 @@ module Querious
         out.empty? ? nil : out
       end
 
-      private def clear_stage_action(stage_id : String) : Array(Flight::ActionResult)
+      private def clear_stage_action(stage_id : String) : Array(Arrow::Flight::ActionResult)
         removed = @shuffle_mutex.synchronize { @shuffle_stages.delete(stage_id) }
         removed.try(&.release)
-        [Flight::ActionResult.new("cleared".to_slice)]
+        [Arrow::Flight::ActionResult.new("cleared".to_slice)]
       end
 
-      private def clear_broadcast_action(table_name : String) : Array(Flight::ActionResult)
+      private def clear_broadcast_action(table_name : String) : Array(Arrow::Flight::ActionResult)
         tbl = @shuffle_mutex.synchronize do
           @session.default_catalog.schema?(@session.default_schema_name).try(&.deregister_table(table_name))
           @broadcast_tables.delete(table_name)
         end
         tbl.try(&.release)
-        [Flight::ActionResult.new("cleared".to_slice)]
+        [Arrow::Flight::ActionResult.new("cleared".to_slice)]
       end
 
       private def stream_shuffle_partition(spec : String) : RecordBatchStream
@@ -1154,33 +1156,33 @@ module Querious
       end
 
       private def hash_repartition_batch(
-        raw_batch : Columnar::RecordBatch,
+        raw_batch : Arrow::RecordBatch,
         key_indices : Array(Int32),
         num_partitions : Int32,
-        buckets : Array(Array(Columnar::RecordBatch)),
-        pool : Columnar::MemoryPool,
+        buckets : Array(Array(Arrow::RecordBatch)),
+        pool : Arrow::MemoryPool,
       ) : Int64
         added_bytes = 0_i64
-        dense = raw_batch.filtered? ? Columnar::Kernels.compact(raw_batch, pool) : raw_batch.retain
-        key_cols = Array(Columnar::ColumnArray).new(key_indices.size)
+        dense = raw_batch.filtered? ? Arrow::Kernels.compact(raw_batch, pool) : raw_batch.retain
+        key_cols = Array(Arrow::ColumnArray).new(key_indices.size)
 
         begin
           key_indices.each do |col_idx|
             col = dense[col_idx]
-            if col.is_a?(Columnar::ConstantArray)
+            if col.is_a?(Arrow::ConstantArray)
               key_cols << Querious.materialize_if_constant(col, pool)
             else
               key_cols << col.retain
             end
           end
 
-          encoded = Columnar::RowEncoder.encode(key_cols, dense.row_count, pool)
+          encoded = Arrow::RowEncoder.encode(key_cols, dense.row_count, pool)
           begin
             row_buckets = Array(Array(UInt32)).new(num_partitions) { [] of UInt32 }
             dense.row_count.times do |r|
               ptr = encoded.row_ptr(r)
               len = encoded.row_len(r)
-              h = Columnar::RowEncoder.hash_bytes(ptr, len)
+              h = Arrow::RowEncoder.hash_bytes(ptr, len)
               p = (h % num_partitions.to_u64).to_i32
               row_buckets[p] << r.to_u32
             end
@@ -1188,13 +1190,13 @@ module Querious
             num_partitions.times do |p|
               rows = row_buckets[p]
               next if rows.empty?
-              sel = Columnar::SelectionVector.from_indices(rows, pool: pool)
+              sel = Arrow::SelectionVector.from_indices(rows, pool: pool)
               begin
-                out_cols = Array(Columnar::ColumnArray).new(dense.column_count)
+                out_cols = Array(Arrow::ColumnArray).new(dense.column_count)
                 begin
-                  dense.columns.each { |c| out_cols << Columnar::Kernels.take(c, sel, pool) }
-                  out_ops = dense.ops.try { |o| Columnar::Kernels.take_primitive(o, sel, pool) }
-                  part_batch = Columnar::RecordBatch.new(dense.schema, out_cols, rows.size, nil, out_ops)
+                  dense.columns.each { |c| out_cols << Arrow::Kernels.take(c, sel, pool) }
+                  out_ops = dense.ops.try { |o| Arrow::Kernels.take_primitive(o, sel, pool) }
+                  part_batch = Arrow::RecordBatch.new(dense.schema, out_cols, rows.size, nil, out_ops)
                   added_bytes += ColumnarSpillCodec.estimate_batch_bytes(part_batch)
                   buckets[p] << part_batch
                 rescue ex
@@ -1236,14 +1238,14 @@ module Querious
 
       # Streams retained shuffle batches and releases any unread batches on `#close`.
       private class ShufflePartitionStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
 
-        @batches : Array(Columnar::RecordBatch)
+        @batches : Array(Arrow::RecordBatch)
         @index = 0
         @wm_sent = false
         @closed = false
 
-        def initialize(@schema : Columnar::Schema, @batches : Array(Columnar::RecordBatch))
+        def initialize(@schema : Arrow::Schema, @batches : Array(Arrow::RecordBatch))
         end
 
         def next_message : StreamMessage
@@ -1278,25 +1280,25 @@ module Querious
       # `DiskManager#open_spill_reader`) followed by any remaining in-memory tail
       # batches, releasing the reader refcount on `#close`.
       private class SpilledShufflePartitionStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
 
         @spills : Array(SpillFile)
         @spill_idx = 0
         @reader : SpillReader? = nil
-        @tail_batches : Array(Columnar::RecordBatch)
+        @tail_batches : Array(Arrow::RecordBatch)
         @tail_idx = 0
         @disk : DiskManager
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @stage : ShuffleStage
         @wm_sent = false
         @closed = false
 
         def initialize(
-          @schema : Columnar::Schema,
+          @schema : Arrow::Schema,
           @spills : Array(SpillFile),
-          @tail_batches : Array(Columnar::RecordBatch),
+          @tail_batches : Array(Arrow::RecordBatch),
           @disk : DiskManager,
-          @pool : Columnar::MemoryPool,
+          @pool : Arrow::MemoryPool,
           @stage : ShuffleStage,
         )
         end
@@ -1360,7 +1362,7 @@ module Querious
       getter worker_id : String
       getter session : Session
       getter service : FlightWorkerService
-      getter server : Flight::FlightServer
+      getter server : Arrow::Flight::FlightServer
       getter role : Cluster::NodeRole
       getter reap_interval : Time::Span
 
@@ -1379,7 +1381,7 @@ module Querious
         @reap_interval : Time::Span = 30.seconds,
         tls_context : OpenSSL::SSL::Context::Server? = nil,
         auth_handler : Proc(Hash(String, String), Bool)? = nil,
-        auth_context_handler : Proc(Hash(String, String), Flight::AuthContext?)? = nil,
+        auth_context_handler : Proc(Hash(String, String), Arrow::Flight::AuthContext?)? = nil,
         disk_manager : DiskManager? = nil,
         shuffle_memory_budget : Int64? = nil,
       )
@@ -1392,7 +1394,7 @@ module Querious
           disk_manager: disk_manager,
           shuffle_memory_budget: shuffle_memory_budget,
         )
-        @server = Flight::FlightServer.new(
+        @server = Arrow::Flight::FlightServer.new(
           @service,
           host: host,
           port: port,
@@ -1468,27 +1470,27 @@ module Querious
     # merged `RecordBatch`es into downstream local operators (`HashAggregateExec`,
     # `SortExec`, `LimitExec`, etc.).
     class FlightExchangeExec < ExecutionPlan
-      getter schema : Columnar::Schema
-      getter sources : Array({WorkerEndpoint, Flight::Ticket})
+      getter schema : Arrow::Schema
+      getter sources : Array({WorkerEndpoint, Arrow::Flight::Ticket})
       getter projection : Array(Int32)?
-      getter client_pool : Flight::FlightClientPool?
+      getter client_pool : Arrow::Flight::FlightClientPool?
       getter headers : Hash(String, String)?
       getter max_retries : Int32
       getter? allow_partial_results : Bool
 
       @warnings : Array(DistributedWarning)?
-      @warnings_mutex : Mutex?
+      @warnings_mutex : Sync::Mutex?
 
       def initialize(
-        full_schema : Columnar::Schema,
-        @sources : Array({WorkerEndpoint, Flight::Ticket}),
+        full_schema : Arrow::Schema,
+        @sources : Array({WorkerEndpoint, Arrow::Flight::Ticket}),
         @projection : Array(Int32)? = nil,
-        @client_pool : Flight::FlightClientPool? = nil,
+        @client_pool : Arrow::Flight::FlightClientPool? = nil,
         @headers : Hash(String, String)? = nil,
         @max_retries : Int32 = 0,
         @allow_partial_results : Bool = false,
         @warnings : Array(DistributedWarning)? = nil,
-        @warnings_mutex : Mutex? = nil,
+        @warnings_mutex : Sync::Mutex? = nil,
       )
         @schema = if proj = @projection
                     full_schema.project(proj)
@@ -1498,16 +1500,16 @@ module Querious
       end
 
       def self.for_ticket(
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         endpoints : Array(WorkerEndpoint),
-        ticket : Flight::Ticket,
+        ticket : Arrow::Flight::Ticket,
         projection : Array(Int32)? = nil,
-        client_pool : Flight::FlightClientPool? = nil,
+        client_pool : Arrow::Flight::FlightClientPool? = nil,
         headers : Hash(String, String)? = nil,
         max_retries : Int32 = 0,
         allow_partial_results : Bool = false,
         warnings : Array(DistributedWarning)? = nil,
-        warnings_mutex : Mutex? = nil,
+        warnings_mutex : Sync::Mutex? = nil,
       ) : FlightExchangeExec
         sources = endpoints.map { |ep| {ep, ticket} }
         new(
@@ -1559,14 +1561,14 @@ module Querious
               loop do
                 attempts += 1
                 err = nil
-                local_client : Flight::FlightClient? = nil
-                stream : RecordBatchStream? = nil
+                local_client : Arrow::Flight::FlightClient? = nil
+                stream : Arrow::BatchStream? = nil
                 sent_any = false
                 begin
                   stream = if cp = cpool
                              cp.do_get(endpoint.host, endpoint.port, ticket, pool, headers: hdrs)
                            else
-                             c = Flight::FlightClient.connect(endpoint.host, endpoint.port, headers: hdrs || {} of String => String)
+                             c = Arrow::Flight::FlightClient.connect(endpoint.host, endpoint.port, headers: hdrs || {} of String => String)
                              local_client = c
                              c.do_get(ticket, pool)
                            end
@@ -1646,13 +1648,13 @@ module Querious
     class KWayMergeSortExec < ExecutionPlan
       getter inputs : Array(ExecutionPlan)
       getter exprs : Array(Physical::PhysicalSortExpr)
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter output_batch_size : Int32
 
       def initialize(
         @inputs : Array(ExecutionPlan),
         @exprs : Array(Physical::PhysicalSortExpr),
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @output_batch_size : Int32 = 8_192,
       )
       end
@@ -1691,15 +1693,15 @@ module Querious
 
       private class StreamCursor
         getter stream : RecordBatchStream
-        property batch : Columnar::RecordBatch? = nil
-        property key_cols : Array(Columnar::ColumnArray) = [] of Columnar::ColumnArray
+        property batch : Arrow::RecordBatch? = nil
+        property key_cols : Array(Arrow::ColumnArray) = [] of Arrow::ColumnArray
         property pos : Int32 = 0
         property exhausted : Bool = false
 
         def initialize(@stream : RecordBatchStream)
         end
 
-        def load_next!(exprs : Array(Physical::PhysicalSortExpr), pool : Columnar::MemoryPool) : Bool
+        def load_next!(exprs : Array(Physical::PhysicalSortExpr), pool : Arrow::MemoryPool) : Bool
           release_current
           loop do
             msg = @stream.next_message
@@ -1709,14 +1711,14 @@ module Querious
               return false
             when Watermark
               next
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               if msg.empty?
                 msg.release
                 next
               end
-              dense = msg.filtered? ? Columnar::Kernels.compact(msg, pool) : msg.retain
+              dense = msg.filtered? ? Arrow::Kernels.compact(msg, pool) : msg.retain
               msg.release
-              keys = Array(Columnar::ColumnArray).new(exprs.size)
+              keys = Array(Arrow::ColumnArray).new(exprs.size)
               begin
                 exprs.each { |se| keys << se.expr.evaluate(dense, pool) }
               rescue ex
@@ -1747,12 +1749,12 @@ module Querious
       end
 
       private class KWayMergeStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
 
         @cursors : Array(StreamCursor)
         @exprs : Array(Physical::PhysicalSortExpr)
         @output_batch_size : Int32
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
         @heap = [] of Int32
         @initialized = false
@@ -1762,9 +1764,9 @@ module Querious
         def initialize(
           streams : Array(RecordBatchStream),
           @exprs : Array(Physical::PhysicalSortExpr),
-          @schema : Columnar::Schema,
+          @schema : Arrow::Schema,
           @output_batch_size : Int32,
-          @pool : Columnar::MemoryPool,
+          @pool : Arrow::MemoryPool,
           @cancellation : CancellationToken,
         )
           @cursors = streams.map { |s| StreamCursor.new(s) }
@@ -1795,7 +1797,7 @@ module Querious
           # Emit a dense merged batch of up to @output_batch_size rows by
           # grouping contiguous runs from the winning cursor into sliced
           # RecordBatch chunks and concatenating them.
-          chunks = [] of Columnar::RecordBatch
+          chunks = [] of Arrow::RecordBatch
           rows_collected = 0
           begin
             while rows_collected < @output_batch_size && !@heap.empty?
@@ -1817,12 +1819,12 @@ module Querious
 
               run_len = c.pos - run_start
               sel_indices = Array(UInt32).new(run_len) { |k| (run_start + k).to_u32 }
-              sel = Columnar::SelectionVector.from_indices(sel_indices, pool: @pool)
+              sel = Arrow::SelectionVector.from_indices(sel_indices, pool: @pool)
               begin
-                cols = Array(Columnar::ColumnArray).new(b.column_count)
+                cols = Array(Arrow::ColumnArray).new(b.column_count)
                 begin
-                  b.columns.each { |col| cols << Columnar::Kernels.take(col, sel, @pool) }
-                  chunks << Columnar::RecordBatch.new(@schema, cols, run_len)
+                  b.columns.each { |col| cols << Arrow::Kernels.take(col, sel, @pool) }
+                  chunks << Arrow::RecordBatch.new(@schema, cols, run_len)
                 rescue ex
                   cols.each(&.release)
                   raise ex
@@ -1843,7 +1845,7 @@ module Querious
               chunks.clear
               out.as(StreamMessage)
             else
-              merged = Columnar::Kernels.concat_batches(chunks, @schema, @pool)
+              merged = Arrow::Kernels.concat_batches(chunks, @schema, @pool)
               chunks.each(&.release)
               chunks.clear
               merged.as(StreamMessage)
@@ -1925,55 +1927,55 @@ module Querious
         end
 
         private def compare_non_null(
-          ca : Columnar::ColumnArray,
+          ca : Arrow::ColumnArray,
           ra : Int32,
-          cb : Columnar::ColumnArray,
+          cb : Arrow::ColumnArray,
           rb : Int32,
         ) : Int32
-          if ca.is_a?(Columnar::ConstantArray)
+          if ca.is_a?(Arrow::ConstantArray)
             ca = ca.value
             ra = 0
           end
-          if cb.is_a?(Columnar::ConstantArray)
+          if cb.is_a?(Arrow::ConstantArray)
             cb = cb.value
             rb = 0
           end
           case ca
-          when Columnar::Int64Array
-            ca.raw_value(ra) <=> cb.as(Columnar::Int64Array).raw_value(rb)
-          when Columnar::Int32Array
-            ca.raw_value(ra) <=> cb.as(Columnar::Int32Array).raw_value(rb)
-          when Columnar::Int16Array
-            ca.raw_value(ra) <=> cb.as(Columnar::Int16Array).raw_value(rb)
-          when Columnar::Int8Array
-            ca.raw_value(ra) <=> cb.as(Columnar::Int8Array).raw_value(rb)
-          when Columnar::UInt64Array
-            ca.raw_value(ra) <=> cb.as(Columnar::UInt64Array).raw_value(rb)
-          when Columnar::UInt32Array
-            ca.raw_value(ra) <=> cb.as(Columnar::UInt32Array).raw_value(rb)
-          when Columnar::UInt16Array
-            ca.raw_value(ra) <=> cb.as(Columnar::UInt16Array).raw_value(rb)
-          when Columnar::UInt8Array
-            ca.raw_value(ra) <=> cb.as(Columnar::UInt8Array).raw_value(rb)
-          when Columnar::Float64Array
+          when Arrow::Int64Array
+            ca.raw_value(ra) <=> cb.as(Arrow::Int64Array).raw_value(rb)
+          when Arrow::Int32Array
+            ca.raw_value(ra) <=> cb.as(Arrow::Int32Array).raw_value(rb)
+          when Arrow::Int16Array
+            ca.raw_value(ra) <=> cb.as(Arrow::Int16Array).raw_value(rb)
+          when Arrow::Int8Array
+            ca.raw_value(ra) <=> cb.as(Arrow::Int8Array).raw_value(rb)
+          when Arrow::UInt64Array
+            ca.raw_value(ra) <=> cb.as(Arrow::UInt64Array).raw_value(rb)
+          when Arrow::UInt32Array
+            ca.raw_value(ra) <=> cb.as(Arrow::UInt32Array).raw_value(rb)
+          when Arrow::UInt16Array
+            ca.raw_value(ra) <=> cb.as(Arrow::UInt16Array).raw_value(rb)
+          when Arrow::UInt8Array
+            ca.raw_value(ra) <=> cb.as(Arrow::UInt8Array).raw_value(rb)
+          when Arrow::Float64Array
             va = ca.raw_value(ra)
-            vb = cb.as(Columnar::Float64Array).raw_value(rb)
+            vb = cb.as(Arrow::Float64Array).raw_value(rb)
             va.nan? ? (vb.nan? ? 0 : 1) : (vb.nan? ? -1 : (va <=> vb || 0))
-          when Columnar::Float32Array
+          when Arrow::Float32Array
             va = ca.raw_value(ra)
-            vb = cb.as(Columnar::Float32Array).raw_value(rb)
+            vb = cb.as(Arrow::Float32Array).raw_value(rb)
             va.nan? ? (vb.nan? ? 0 : 1) : (vb.nan? ? -1 : (va <=> vb || 0))
-          when Columnar::Utf8ViewArray
+          when Arrow::Utf8ViewArray
             ba = ca.raw_bytes(ra)
-            bb = cb.as(Columnar::Utf8ViewArray).raw_bytes(rb)
+            bb = cb.as(Arrow::Utf8ViewArray).raw_bytes(rb)
             min_len = Math.min(ba.size, bb.size)
             min_len.times do |i|
               diff = ba[i].to_i32 - bb[i].to_i32
               return diff if diff != 0
             end
             ba.size <=> bb.size
-          when Columnar::BooleanArray
-            (ca.raw_value(ra) ? 1 : 0) <=> (cb.as(Columnar::BooleanArray).raw_value(rb) ? 1 : 0)
+          when Arrow::BooleanArray
+            (ca.raw_value(ra) ? 1 : 0) <=> (cb.as(Arrow::BooleanArray).raw_value(rb) ? 1 : 0)
           else
             raise UnsupportedError.new("KWayMergeSortExec unsupported sort key column #{ca.class}")
           end
@@ -1987,15 +1989,15 @@ module Querious
     class FlightExchangeTable
       include TableProvider
 
-      getter schema : Columnar::Schema
-      getter sources : Array({WorkerEndpoint, Flight::Ticket})
-      getter client_pool : Flight::FlightClientPool?
+      getter schema : Arrow::Schema
+      getter sources : Array({WorkerEndpoint, Arrow::Flight::Ticket})
+      getter client_pool : Arrow::Flight::FlightClientPool?
       getter headers : Hash(String, String)?
 
       def initialize(
-        @schema : Columnar::Schema,
-        @sources : Array({WorkerEndpoint, Flight::Ticket}),
-        @client_pool : Flight::FlightClientPool? = nil,
+        @schema : Arrow::Schema,
+        @sources : Array({WorkerEndpoint, Arrow::Flight::Ticket}),
+        @client_pool : Arrow::Flight::FlightClientPool? = nil,
         @headers : Hash(String, String)? = nil,
       )
       end
@@ -2034,7 +2036,7 @@ module Querious
       getter reduce_endpoints : Array(WorkerEndpoint)
       getter execution_context : Fiber::ExecutionContext
       getter membership : Cluster::ClusterMembership?
-      getter client_pool : Flight::FlightClientPool
+      getter client_pool : Arrow::Flight::FlightClientPool
       getter leg_timeout : Time::Span
       getter max_retries : Int32
       getter? allow_partial_results : Bool
@@ -2050,7 +2052,7 @@ module Querious
       def initialize(
         @endpoints : Array(WorkerEndpoint) = [] of WorkerEndpoint,
         @execution_context : Fiber::ExecutionContext = Fiber::ExecutionContext.default,
-        client_pool : Flight::FlightClientPool? = nil,
+        client_pool : Arrow::Flight::FlightClientPool? = nil,
         @leg_timeout : Time::Span = 30.seconds,
         @max_retries : Int32 = 1,
         @allow_partial_results : Bool = false,
@@ -2068,7 +2070,7 @@ module Querious
           @client_pool = cp
           @owns_pool = false
         else
-          @client_pool = Flight::FlightClientPool.new(
+          @client_pool = Arrow::Flight::FlightClientPool.new(
             auth_token: @auth_token,
             headers: build_headers,
             read_timeout: @leg_timeout,
@@ -2085,7 +2087,7 @@ module Querious
         membership : Cluster::ClusterMembership,
         execution_context : Fiber::ExecutionContext = Fiber::ExecutionContext.default,
         local_endpoint : WorkerEndpoint? = nil,
-        client_pool : Flight::FlightClientPool? = nil,
+        client_pool : Arrow::Flight::FlightClientPool? = nil,
         leg_timeout : Time::Span = 30.seconds,
         max_retries : Int32 = 1,
         allow_partial_results : Bool = false,
@@ -2183,7 +2185,7 @@ module Querious
         all_eps.each do |ep|
           begin
             ok = @client_pool.with_client(ep.host, ep.port) do |client|
-              res = client.do_action(Flight::Action.new("health"), headers: hdrs)
+              res = client.do_action(Arrow::Flight::Action.new("health"), headers: hdrs)
               !res.empty? && String.new(res[0].body) == "ok"
             end
             results[ep.worker_id] = ok
@@ -2209,7 +2211,7 @@ module Querious
       # - Sharded cold file splits via `cold_files` (zero duplicate cold scanning!)
       def execute_distributed_query(
         query : String | LogicalPlan | LogicalPlanBuilder,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         session : Session? = nil,
         use_hash_shuffle : Bool = false,
         reduce_workers : Array(WorkerEndpoint)? = nil,
@@ -2243,7 +2245,7 @@ module Querious
 
         dist_plan = @planner.plan(logical_plan)
         warnings = [] of DistributedWarning
-        warnings_mutex = Mutex.new
+        warnings_mutex = Sync::Mutex.new
 
         batches = execute_distributed_plan(
           dist_plan,
@@ -2266,7 +2268,7 @@ module Querious
       # Used by `QueryFrontend` to cache mergeable partial-aggregate sub-windows!
       def execute_partial_stage(
         dist_plan : DistributedPlan,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         include_cold : Bool = false,
         cold_worker_count : Int32? = nil,
         allow_partial_results : Bool = @allow_partial_results,
@@ -2274,7 +2276,7 @@ module Querious
         headers : Hash(String, String)? = nil,
         cold_files : Array(String)? = nil,
         split_strategy : SplitAssignmentStrategy = SplitAssignmentStrategy::ConsistentHash,
-      ) : {Columnar::Schema, Array(Columnar::RecordBatch), Array(DistributedWarning)}
+      ) : {Arrow::Schema, Array(Arrow::RecordBatch), Array(DistributedWarning)}
         target_workers, worker_splits = select_scan_workers_and_splits(
           include_cold: include_cold,
           cold_worker_count: cold_worker_count,
@@ -2284,7 +2286,7 @@ module Querious
         raise Error.new("DistributedCoordinator has no available worker endpoints") if target_workers.empty?
         leg_headers = build_headers(tenant_id: tenant_id, headers: headers)
         warnings = [] of DistributedWarning
-        warnings_mutex = Mutex.new
+        warnings_mutex = Sync::Mutex.new
 
         stage1_id = next_stage_id
         sub_bytes = Substrait.to_bytes(dist_plan.worker_plan)
@@ -2306,9 +2308,9 @@ module Querious
             worker_splits: worker_splits,
           )
           if healthy.empty?
-            return {partial_schema, [] of Columnar::RecordBatch, warnings}
+            return {partial_schema, [] of Arrow::RecordBatch, warnings}
           end
-          s1_sources = healthy.map { |ep| {ep, Flight::Ticket.new("shuffle:#{stage1_id}:0")} }
+          s1_sources = healthy.map { |ep| {ep, Arrow::Flight::Ticket.new("shuffle:#{stage1_id}:0")} }
           exchange = FlightExchangeExec.new(
             partial_schema,
             s1_sources,
@@ -2332,7 +2334,7 @@ module Querious
       # and `Distinct` before running the global coordinator post-plan.
       def execute_worker_stage(
         dist_plan : DistributedPlan,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         include_cold : Bool = false,
         cold_worker_count : Int32? = nil,
         allow_partial_results : Bool = @allow_partial_results,
@@ -2340,7 +2342,7 @@ module Querious
         headers : Hash(String, String)? = nil,
         cold_files : Array(String)? = nil,
         split_strategy : SplitAssignmentStrategy = SplitAssignmentStrategy::ConsistentHash,
-      ) : {Columnar::Schema, Array(Columnar::RecordBatch), Array(DistributedWarning)}
+      ) : {Arrow::Schema, Array(Arrow::RecordBatch), Array(DistributedWarning)}
         target_workers, worker_splits = select_scan_workers_and_splits(
           include_cold: include_cold,
           cold_worker_count: cold_worker_count,
@@ -2350,7 +2352,7 @@ module Querious
         raise Error.new("DistributedCoordinator has no available worker endpoints") if target_workers.empty?
         leg_headers = build_headers(tenant_id: tenant_id, headers: headers)
         warnings = [] of DistributedWarning
-        warnings_mutex = Mutex.new
+        warnings_mutex = Sync::Mutex.new
 
         sources = build_worker_substrait_sources(dist_plan.worker_plan, target_workers, worker_splits)
         exchange = FlightExchangeExec.new(
@@ -2371,16 +2373,16 @@ module Querious
       # `FlightExchangeExec` and returns all collected `RecordBatch`es.
       def execute_distributed_sql(
         sql : String,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
-      ) : Array(Columnar::RecordBatch)
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : Array(Arrow::RecordBatch)
         workers = hot_workers
         raise Error.new("DistributedCoordinator has no registered worker endpoints") if workers.empty?
         hdrs = build_headers
-        schema = probe_schema(workers.first, Flight::FlightDescriptor.for_command(sql), hdrs)
+        schema = probe_schema(workers.first, Arrow::Flight::FlightDescriptor.for_command(sql), hdrs)
         exchange = FlightExchangeExec.for_ticket(
           schema,
           workers,
-          Flight::Ticket.new("sql:#{sql}"),
+          Arrow::Flight::Ticket.new("sql:#{sql}"),
           client_pool: @client_pool,
           headers: hdrs,
           max_retries: @max_retries,
@@ -2393,8 +2395,8 @@ module Querious
         worker_sql : String,
         merge_sql : String,
         temp_table : String,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
-      ) : Array(Columnar::RecordBatch)
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : Array(Arrow::RecordBatch)
         workers = hot_workers
         raise Error.new("DistributedCoordinator has no registered worker endpoints") if workers.empty?
         stage_id = next_stage_id
@@ -2403,7 +2405,7 @@ module Querious
 
         begin
           partial_schema, healthy = dispatch_stage(req, workers, hdrs, allow_partial: false)
-          sources = healthy.map { |ep| {ep, Flight::Ticket.new("shuffle:#{stage_id}:0")} }
+          sources = healthy.map { |ep| {ep, Arrow::Flight::Ticket.new("shuffle:#{stage_id}:0")} }
           coord_session = Session.new(RuntimeEnv.new(memory_pool: pool, execution_context: @execution_context))
           coord_session.register_table(temp_table, FlightExchangeTable.new(partial_schema, sources, client_pool: @client_pool, headers: hdrs))
           coord_session.collect(coord_session.sql(merge_sql))
@@ -2417,8 +2419,8 @@ module Querious
       # Flight, and pulls results in parallel via `FlightExchangeExec`.
       def execute_substrait_on_workers(
         plan : LogicalPlan,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
-      ) : Array(Columnar::RecordBatch)
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : Array(Arrow::RecordBatch)
         workers = hot_workers
         raise Error.new("DistributedCoordinator has no registered worker endpoints") if workers.empty?
         hdrs = build_headers
@@ -2436,8 +2438,8 @@ module Querious
 
       def execute_substrait_on_workers(
         builder : LogicalPlanBuilder,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
-      ) : Array(Columnar::RecordBatch)
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : Array(Arrow::RecordBatch)
         execute_substrait_on_workers(builder.build, pool)
       end
 
@@ -2446,11 +2448,11 @@ module Querious
       # parallel via `FlightExchangeExec`, and cleans up worker shuffle buffers.
       def execute_shuffle_stage(
         num_partitions : Int32,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         sql : String? = nil,
         plan : LogicalPlan? = nil,
         hash_key_columns : Array(Int32) = [] of Int32,
-      ) : Array(Array(Columnar::RecordBatch))
+      ) : Array(Array(Arrow::RecordBatch))
         workers = hot_workers
         raise Error.new("DistributedCoordinator has no registered worker endpoints") if workers.empty?
         stage_id = next_stage_id
@@ -2464,11 +2466,11 @@ module Querious
         )
         hdrs = build_headers
 
-        results = Array(Array(Columnar::RecordBatch)).new(num_partitions) { [] of Columnar::RecordBatch }
+        results = Array(Array(Arrow::RecordBatch)).new(num_partitions) { [] of Arrow::RecordBatch }
         begin
           stage_schema, healthy = dispatch_stage(req, workers, hdrs, allow_partial: false)
           num_partitions.times do |part_id|
-            sources = healthy.map { |ep| {ep, Flight::Ticket.new("shuffle:#{stage_id}:#{part_id}")} }
+            sources = healthy.map { |ep| {ep, Arrow::Flight::Ticket.new("shuffle:#{stage_id}:#{part_id}")} }
             exchange = FlightExchangeExec.new(
               stage_schema,
               sources,
@@ -2491,14 +2493,14 @@ module Querious
         dist_plan : DistributedPlan,
         target_workers : Array(WorkerEndpoint),
         worker_splits : Hash(WorkerEndpoint, Array(String))?,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         use_hash_shuffle : Bool,
         reduce_workers : Array(WorkerEndpoint)?,
         leg_headers : Hash(String, String),
         allow_partial_results : Bool,
         warnings : Array(DistributedWarning),
-        warnings_mutex : Mutex,
-      ) : Array(Columnar::RecordBatch)
+        warnings_mutex : Sync::Mutex,
+      ) : Array(Arrow::RecordBatch)
         case dist_plan.stage_kind
         when DistributedStageKind::PartialFinalAggregate
           agg = dist_plan.aggregate_node.not_nil!
@@ -2679,12 +2681,12 @@ module Querious
         workers : Array(WorkerEndpoint),
         worker_splits : Hash(WorkerEndpoint, Array(String))?,
         reducers : Array(WorkerEndpoint)?,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         headers : Hash(String, String),
         allow_partial : Bool,
         warnings : Array(DistributedWarning),
-        warnings_mutex : Mutex,
-      ) : Array(Columnar::RecordBatch)
+        warnings_mutex : Sync::Mutex,
+      ) : Array(Arrow::RecordBatch)
         stage1_id = next_stage_id
         sub_bytes = Substrait.to_bytes(dist_plan.worker_plan)
         num_parts = reducers ? reducers.size : 1
@@ -2718,7 +2720,7 @@ module Querious
           stage_output_exec : ExecutionPlan = if red = reducers
             s2_id = next_stage_id
             stage2_id = s2_id
-            partial_sch_bytes = Flight::WireCodec.encode_schema(partial_schema)
+            partial_sch_bytes = Arrow::Flight::WireCodec.encode_schema(partial_schema)
 
             s2_done = Channel({WorkerEndpoint, Exception?}).new(red.size)
             red.each_with_index do |reducer_ep, part_id|
@@ -2734,7 +2736,7 @@ module Querious
                 partial_schema_bytes: partial_sch_bytes,
               )
               payload2 = req2.to_proto
-              action2 = Flight::Action.new("execute_stage", payload2)
+              action2 = Arrow::Flight::Action.new("execute_stage", payload2)
 
               @execution_context.spawn do
                 err : Exception? = nil
@@ -2748,7 +2750,7 @@ module Querious
             end
 
             healthy_s2 = collect_reducer_results(s2_done, red.size, allow_partial, warnings, warnings_mutex)
-            s2_sources = healthy_s2.map { |ep| {ep, Flight::Ticket.new("shuffle:#{s2_id}:0")} }
+            s2_sources = healthy_s2.map { |ep| {ep, Arrow::Flight::Ticket.new("shuffle:#{s2_id}:0")} }
             FlightExchangeExec.new(
               agg.schema,
               s2_sources,
@@ -2760,7 +2762,7 @@ module Querious
               warnings_mutex: warnings_mutex,
             )
           else
-            s1_sources = healthy_s1.map { |ep| {ep, Flight::Ticket.new("shuffle:#{stage1_id}:0")} }
+            s1_sources = healthy_s1.map { |ep| {ep, Arrow::Flight::Ticket.new("shuffle:#{stage1_id}:0")} }
             exchange = FlightExchangeExec.new(
               partial_schema,
               s1_sources,
@@ -2794,12 +2796,12 @@ module Querious
         dist_plan : DistributedPlan,
         workers : Array(WorkerEndpoint),
         worker_splits : Hash(WorkerEndpoint, Array(String))?,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         headers : Hash(String, String),
         allow_partial : Bool,
         warnings : Array(DistributedWarning),
-        warnings_mutex : Mutex,
-      ) : Array(Columnar::RecordBatch)
+        warnings_mutex : Sync::Mutex,
+      ) : Array(Arrow::RecordBatch)
         right_plan = dist_plan.right_plan.not_nil!
         left_plan = dist_plan.left_plan.not_nil!
         bcast_name = "#{FlightWorkerService::BROADCAST_PREFIX}#{next_stage_id}"
@@ -2835,7 +2837,7 @@ module Querious
                   stream = src.execute(0, ctx)
                   begin
                     client.do_put(
-                      Flight::FlightDescriptor.for_path([bcast_name]),
+                      Arrow::Flight::FlightDescriptor.for_path([bcast_name]),
                       stream,
                       pool,
                       headers: headers,
@@ -2913,12 +2915,12 @@ module Querious
         workers : Array(WorkerEndpoint),
         worker_splits : Hash(WorkerEndpoint, Array(String))?,
         explicit_reducers : Array(WorkerEndpoint)?,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         headers : Hash(String, String),
         allow_partial : Bool,
         warnings : Array(DistributedWarning),
-        warnings_mutex : Mutex,
-      ) : Array(Columnar::RecordBatch)
+        warnings_mutex : Sync::Mutex,
+      ) : Array(Arrow::RecordBatch)
         join = dist_plan.join_node.not_nil!
         left_plan = dist_plan.left_plan.not_nil!
         right_plan = dist_plan.right_plan.not_nil!
@@ -2973,8 +2975,8 @@ module Querious
           s2_id = next_stage_id
           stage2_id = s2_id
           join_sub_bytes = Substrait.to_bytes(join)
-          left_sch_bytes = Flight::WireCodec.encode_schema(left_schema)
-          right_sch_bytes = Flight::WireCodec.encode_schema(right_schema)
+          left_sch_bytes = Arrow::Flight::WireCodec.encode_schema(left_schema)
+          right_sch_bytes = Arrow::Flight::WireCodec.encode_schema(right_schema)
 
           s2_done = Channel({WorkerEndpoint, Exception?}).new(reducers.size)
           reducers.each_with_index do |reducer_ep, part_id|
@@ -2996,7 +2998,7 @@ module Querious
               right_schema_bytes: right_sch_bytes,
               join_interval: join.interval,
             )
-            action2 = Flight::Action.new("execute_stage", req2.to_proto)
+            action2 = Arrow::Flight::Action.new("execute_stage", req2.to_proto)
 
             @execution_context.spawn do
               err : Exception? = nil
@@ -3010,7 +3012,7 @@ module Querious
           end
 
           healthy_s2 = collect_reducer_results(s2_done, reducers.size, allow_partial, warnings, warnings_mutex)
-          s2_sources = healthy_s2.map { |ep| {ep, Flight::Ticket.new("shuffle:#{s2_id}:0")} }
+          s2_sources = healthy_s2.map { |ep| {ep, Arrow::Flight::Ticket.new("shuffle:#{s2_id}:0")} }
           exchange = FlightExchangeExec.new(
             join.schema,
             s2_sources,
@@ -3039,12 +3041,12 @@ module Querious
         dist_plan : DistributedPlan,
         workers : Array(WorkerEndpoint),
         worker_splits : Hash(WorkerEndpoint, Array(String))?,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         headers : Hash(String, String),
         allow_partial : Bool,
         warnings : Array(DistributedWarning),
-        warnings_mutex : Mutex,
-      ) : Array(Columnar::RecordBatch)
+        warnings_mutex : Sync::Mutex,
+      ) : Array(Arrow::RecordBatch)
         sort_node = dist_plan.sort_node.not_nil!
         sources = build_worker_substrait_sources(dist_plan.worker_plan, workers, worker_splits)
 
@@ -3085,12 +3087,12 @@ module Querious
         worker_splits : Hash(WorkerEndpoint, Array(String))?,
         use_hash_shuffle : Bool,
         explicit_reducers : Array(WorkerEndpoint)?,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         headers : Hash(String, String),
         allow_partial : Bool,
         warnings : Array(DistributedWarning),
-        warnings_mutex : Mutex,
-      ) : Array(Columnar::RecordBatch)
+        warnings_mutex : Sync::Mutex,
+      ) : Array(Arrow::RecordBatch)
         win_node = dist_plan.window_node.not_nil!
         reducers = if !dist_plan.hash_key_columns.empty? && (use_hash_shuffle || explicit_reducers)
                      resolve_shuffle_reducers(explicit_reducers)
@@ -3127,7 +3129,7 @@ module Querious
             s2_id = next_stage_id
             stage2_id = s2_id
             win_sub_bytes = Substrait.to_bytes(win_node)
-            in_sch_bytes = Flight::WireCodec.encode_schema(in_schema)
+            in_sch_bytes = Arrow::Flight::WireCodec.encode_schema(in_schema)
 
             s2_done = Channel({WorkerEndpoint, Exception?}).new(red.size)
             red.each_with_index do |reducer_ep, part_id|
@@ -3142,7 +3144,7 @@ module Querious
                 upstream_sources: upstream,
                 partial_schema_bytes: in_sch_bytes,
               )
-              action2 = Flight::Action.new("execute_stage", req2.to_proto)
+              action2 = Arrow::Flight::Action.new("execute_stage", req2.to_proto)
               @execution_context.spawn do
                 err : Exception? = nil
                 begin
@@ -3155,7 +3157,7 @@ module Querious
             end
 
             healthy_s2 = collect_reducer_results(s2_done, red.size, allow_partial, warnings, warnings_mutex)
-            s2_sources = healthy_s2.map { |ep| {ep, Flight::Ticket.new("shuffle:#{s2_id}:0")} }
+            s2_sources = healthy_s2.map { |ep| {ep, Arrow::Flight::Ticket.new("shuffle:#{s2_id}:0")} }
             exchange = FlightExchangeExec.new(
               win_node.schema,
               s2_sources,
@@ -3198,12 +3200,12 @@ module Querious
         worker_splits : Hash(WorkerEndpoint, Array(String))?,
         use_hash_shuffle : Bool,
         reduce_workers : Array(WorkerEndpoint)?,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         headers : Hash(String, String),
         allow_partial : Bool,
         warnings : Array(DistributedWarning),
-        warnings_mutex : Mutex,
-      ) : Array(Columnar::RecordBatch)
+        warnings_mutex : Sync::Mutex,
+      ) : Array(Arrow::RecordBatch)
         set_op = dist_plan.set_op_node.not_nil!
         left_plan = dist_plan.left_plan.not_nil!
         right_plan = dist_plan.right_plan.not_nil!
@@ -3212,7 +3214,7 @@ module Querious
         left_branch : LogicalPlan = !set_op.all? && simple_leaf_branch?(left_plan) ? Plan::Distinct.new(left_plan) : left_plan
         right_branch : LogicalPlan = !set_op.all? && simple_leaf_branch?(right_plan) ? Plan::Distinct.new(right_plan) : right_plan
 
-        owned_batches = [] of Columnar::RecordBatch
+        owned_batches = [] of Arrow::RecordBatch
         begin
           left_exec = build_branch_exec(
             left_branch,
@@ -3265,12 +3267,12 @@ module Querious
         worker_splits : Hash(WorkerEndpoint, Array(String))?,
         use_hash_shuffle : Bool,
         reduce_workers : Array(WorkerEndpoint)?,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         headers : Hash(String, String),
         allow_partial : Bool,
         warnings : Array(DistributedWarning),
-        warnings_mutex : Mutex,
-        owned_batches : Array(Columnar::RecordBatch),
+        warnings_mutex : Sync::Mutex,
+        owned_batches : Array(Arrow::RecordBatch),
       ) : ExecutionPlan
         if simple_leaf_branch?(branch) || (branch.is_a?(Plan::Distinct) && simple_leaf_branch?(branch.input))
           sources = build_worker_substrait_sources(branch, workers, worker_splits)
@@ -3308,7 +3310,7 @@ module Querious
         count : Int32,
         allow_partial : Bool,
         warnings : Array(DistributedWarning),
-        warnings_mutex : Mutex,
+        warnings_mutex : Sync::Mutex,
       ) : Array(WorkerEndpoint)
         healthy = [] of WorkerEndpoint
         first_err : Exception? = nil
@@ -3338,12 +3340,12 @@ module Querious
         dist_plan : DistributedPlan,
         workers : Array(WorkerEndpoint),
         worker_splits : Hash(WorkerEndpoint, Array(String))?,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         headers : Hash(String, String),
         allow_partial : Bool,
         warnings : Array(DistributedWarning),
-        warnings_mutex : Mutex,
-      ) : Array(Columnar::RecordBatch)
+        warnings_mutex : Sync::Mutex,
+      ) : Array(Arrow::RecordBatch)
         sources = build_worker_substrait_sources(dist_plan.worker_plan, workers, worker_splits)
         exchange = FlightExchangeExec.new(
           dist_plan.worker_plan.schema,
@@ -3364,13 +3366,13 @@ module Querious
         worker_splits : Hash(WorkerEndpoint, Array(String))?,
         use_hash_shuffle : Bool,
         reduce_workers : Array(WorkerEndpoint)?,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         headers : Hash(String, String),
         allow_partial : Bool,
         warnings : Array(DistributedWarning),
-        warnings_mutex : Mutex,
-      ) : Array(Columnar::RecordBatch)
-        owned_batches = [] of Columnar::RecordBatch
+        warnings_mutex : Sync::Mutex,
+      ) : Array(Arrow::RecordBatch)
+        owned_batches = [] of Arrow::RecordBatch
         begin
           join_exec : ExecutionPlan = case wp = dist_plan.worker_plan
           when Plan::Join
@@ -3415,7 +3417,7 @@ module Querious
         plan : LogicalPlan,
         workers : Array(WorkerEndpoint),
         worker_splits : Hash(WorkerEndpoint, Array(String))?,
-      ) : Array({WorkerEndpoint, Flight::Ticket})
+      ) : Array({WorkerEndpoint, Arrow::Flight::Ticket})
         base_ticket = make_substrait_ticket(plan)
         return workers.map { |ep| {ep, base_ticket} } unless worker_splits
 
@@ -3425,20 +3427,20 @@ module Querious
         end
       end
 
-      private def wrap_ticket_with_files(inner : Flight::Ticket, files : Array(String)) : Flight::Ticket
+      private def wrap_ticket_with_files(inner : Arrow::Flight::Ticket, files : Array(String)) : Arrow::Flight::Ticket
         prefix = "files:#{files.to_json}".to_slice
         io = IO::Memory.new(prefix.size + 1 + inner.ticket.size)
         io.write(prefix)
         io.write_byte(0_u8)
         io.write(inner.ticket)
-        Flight::Ticket.new(io.to_slice)
+        Arrow::Flight::Ticket.new(io.to_slice)
       end
 
       private def run_coordinator_post_plan(
         dist_plan : DistributedPlan,
         stage_input_exec : ExecutionPlan,
-        pool : Columnar::MemoryPool,
-      ) : Array(Columnar::RecordBatch)
+        pool : Arrow::MemoryPool,
+      ) : Array(Arrow::RecordBatch)
         bound_plan = dist_plan.bind_coordinator_plan(stage_input_exec)
         execute_bound_coordinator_plan(bound_plan, pool)
       end
@@ -3446,16 +3448,16 @@ module Querious
       private def run_coordinator_post_ancestors_plan(
         dist_plan : DistributedPlan,
         stage_input_exec : ExecutionPlan,
-        pool : Columnar::MemoryPool,
-      ) : Array(Columnar::RecordBatch)
+        pool : Arrow::MemoryPool,
+      ) : Array(Arrow::RecordBatch)
         bound_plan = dist_plan.bind_post_ancestors_plan(stage_input_exec)
         execute_bound_coordinator_plan(bound_plan, pool)
       end
 
       private def execute_bound_coordinator_plan(
         bound_plan : LogicalPlan,
-        pool : Columnar::MemoryPool,
-      ) : Array(Columnar::RecordBatch)
+        pool : Arrow::MemoryPool,
+      ) : Array(Arrow::RecordBatch)
         runtime = RuntimeEnv.new(memory_pool: pool, execution_context: @execution_context)
         coord_session = Session.new(runtime)
         phys = coord_session.planner.create_physical_plan(bound_plan, runtime, coord_session.config)
@@ -3469,7 +3471,7 @@ module Querious
 
       private def build_schema_session(
         workers : Array(WorkerEndpoint),
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         headers : Hash(String, String),
       ) : Session
         sess = Session.new(RuntimeEnv.new(memory_pool: pool, execution_context: @execution_context))
@@ -3482,7 +3484,7 @@ module Querious
             flights.each do |fi|
               next if fi.descriptor.path.empty?
               tname = fi.descriptor.path.join(".")
-              sch = Flight::WireCodec.decode_schema(fi.schema_bytes)
+              sch = Arrow::Flight::WireCodec.decode_schema(fi.schema_bytes)
               sess.register_table(tname, SchemaOnlyTable.new(sch))
             end
             return sess
@@ -3510,12 +3512,12 @@ module Querious
         merged
       end
 
-      private def make_substrait_ticket(plan : LogicalPlan) : Flight::Ticket
+      private def make_substrait_ticket(plan : LogicalPlan) : Arrow::Flight::Ticket
         substrait_bytes = Substrait.to_bytes(plan)
         ticket_io = IO::Memory.new(10 + substrait_bytes.size)
         ticket_io.write("substrait:".to_slice)
         ticket_io.write(substrait_bytes)
-        Flight::Ticket.new(ticket_io.to_slice)
+        Arrow::Flight::Ticket.new(ticket_io.to_slice)
       end
 
       private def next_stage_id : String
@@ -3524,20 +3526,20 @@ module Querious
 
       private def probe_schema(
         endpoint : WorkerEndpoint,
-        descriptor : Flight::FlightDescriptor,
+        descriptor : Arrow::Flight::FlightDescriptor,
         headers : Hash(String, String),
-      ) : Columnar::Schema
+      ) : Arrow::Schema
         @client_pool.with_client(endpoint.host, endpoint.port) do |client|
           info = client.get_flight_info(descriptor, headers: headers)
-          Flight::WireCodec.decode_schema(info.schema_bytes)
+          Arrow::Flight::WireCodec.decode_schema(info.schema_bytes)
         end
       end
 
       private def execute_action_with_retry(
         ep : WorkerEndpoint,
-        action : Flight::Action,
+        action : Arrow::Flight::Action,
         headers : Hash(String, String),
-      ) : Array(Flight::ActionResult)
+      ) : Array(Arrow::Flight::ActionResult)
         attempts = 0
         loop do
           attempts += 1
@@ -3558,11 +3560,11 @@ module Querious
         headers : Hash(String, String),
         allow_partial : Bool = false,
         warnings : Array(DistributedWarning)? = nil,
-        warnings_mutex : Mutex? = nil,
+        warnings_mutex : Sync::Mutex? = nil,
         worker_splits : Hash(WorkerEndpoint, Array(String))? = nil,
-      ) : {Columnar::Schema, Array(WorkerEndpoint)}
+      ) : {Arrow::Schema, Array(WorkerEndpoint)}
         default_payload = worker_splits ? nil : req.to_proto
-        done = Channel({WorkerEndpoint, Columnar::Schema?, Exception?}).new(workers.size)
+        done = Channel({WorkerEndpoint, Arrow::Schema?, Exception?}).new(workers.size)
 
         workers.each do |ep|
           payload = if splits = worker_splits
@@ -3571,15 +3573,15 @@ module Querious
                     else
                       default_payload || req.to_proto
                     end
-          action = Flight::Action.new("execute_stage", payload)
+          action = Arrow::Flight::Action.new("execute_stage", payload)
 
           @execution_context.spawn do
-            schema : Columnar::Schema? = nil
+            schema : Arrow::Schema? = nil
             err : Exception? = nil
             begin
               res = execute_action_with_retry(ep, action, headers)
               raise Error.new("Worker #{ep.worker_id} returned no schema from execute_stage") if res.empty?
-              schema = Flight::WireCodec.decode_schema(res[0].body)
+              schema = Arrow::Flight::WireCodec.decode_schema(res[0].body)
             rescue ex
               err = ex
             end
@@ -3587,7 +3589,7 @@ module Querious
           end
         end
 
-        stage_schema : Columnar::Schema? = nil
+        stage_schema : Arrow::Schema? = nil
         first_error : Exception? = nil
         healthy = [] of WorkerEndpoint
         workers.size.times do
@@ -3619,7 +3621,7 @@ module Querious
         if s = stage_schema
           {s, healthy}
         elsif allow_partial
-          {Columnar::Schema.new([] of Columnar::Field), healthy}
+          {Arrow::Schema.new([] of Arrow::Field), healthy}
         else
           raise Error.new("No worker returned a schema for stage #{req.stage_id}")
         end
@@ -3630,8 +3632,8 @@ module Querious
         workers : Array(WorkerEndpoint),
         headers : Hash(String, String),
       ) : Nil
-        action = Flight::Action.new("clear_stage", stage_id.to_slice)
-        done = Channel(Nil).new(workers.size)
+        action = Arrow::Flight::Action.new("clear_stage", stage_id.to_slice)
+        wg = WaitGroup.new(workers.size)
 
         workers.each do |ep|
           @execution_context.spawn do
@@ -3642,12 +3644,12 @@ module Querious
             rescue
               # Best-effort cleanup; TTL reaper guarantees bounded worker RAM on failures
             ensure
-              done.send(nil)
+              wg.done
             end
           end
         end
 
-        workers.size.times { done.receive }
+        wg.wait
       end
 
       private def clear_broadcast_on_workers(
@@ -3655,8 +3657,8 @@ module Querious
         workers : Array(WorkerEndpoint),
         headers : Hash(String, String),
       ) : Nil
-        action = Flight::Action.new("clear_broadcast", table_name.to_slice)
-        done = Channel(Nil).new(workers.size)
+        action = Arrow::Flight::Action.new("clear_broadcast", table_name.to_slice)
+        wg = WaitGroup.new(workers.size)
 
         workers.each do |ep|
           @execution_context.spawn do
@@ -3666,15 +3668,15 @@ module Querious
               end
             rescue
             ensure
-              done.send(nil)
+              wg.done
             end
           end
         end
 
-        workers.size.times { done.receive }
+        wg.wait
       end
 
-      private def collect_exchange(exchange : FlightExchangeExec, pool : Columnar::MemoryPool) : Array(Columnar::RecordBatch)
+      private def collect_exchange(exchange : FlightExchangeExec, pool : Arrow::MemoryPool) : Array(Arrow::RecordBatch)
         ctx = TaskContext.new(RuntimeEnv.new(memory_pool: pool, execution_context: @execution_context))
         exchange.execute(0, ctx).collect_batches
       end

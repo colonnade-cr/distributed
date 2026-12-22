@@ -7,28 +7,28 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
         with_checked_pool do |coord_pool|
           ctx = Fiber::ExecutionContext::Parallel.new("dist-spec", maximum: 4)
 
-          schema = Querious::Columnar::Schema.new([
-            Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-            Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
-            Querious::Columnar::Field.new("qty", Querious::Columnar::DataType.int64, nullable: false),
+          schema = Arrow::Schema.new([
+            Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+            Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
+            Arrow::Field.new("qty", Arrow::DataType.int64, nullable: false),
           ])
 
           # Worker 1 partition
           s1 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: w1_pool, execution_context: ctx))
-          b1 = Querious::Columnar::RecordBatch.new(schema, [
-            Querious::Columnar::Utf8ViewArray.from_values(["east", "west", "east"], pool: w1_pool),
-            Querious::Columnar::Float64Array.from_values([10.0, 50.0, 30.0], pool: w1_pool),
-            Querious::Columnar::Int64Array.from_values([2_i64, 5_i64, 3_i64], pool: w1_pool),
-          ] of Querious::Columnar::ColumnArray)
+          b1 = Arrow::RecordBatch.new(schema, [
+            Arrow::Utf8ViewArray.from_values(["east", "west", "east"], pool: w1_pool),
+            Arrow::Float64Array.from_values([10.0, 50.0, 30.0], pool: w1_pool),
+            Arrow::Int64Array.from_values([2_i64, 5_i64, 3_i64], pool: w1_pool),
+          ] of Arrow::ColumnArray)
           t1 = s1.register_batches("sales", schema, [b1])
 
           # Worker 2 partition
           s2 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: w2_pool, execution_context: ctx))
-          b2 = Querious::Columnar::RecordBatch.new(schema, [
-            Querious::Columnar::Utf8ViewArray.from_values(["east", "north", "west"], pool: w2_pool),
-            Querious::Columnar::Float64Array.from_values([25.0, 100.0, 20.0], pool: w2_pool),
-            Querious::Columnar::Int64Array.from_values([4_i64, 10_i64, 1_i64], pool: w2_pool),
-          ] of Querious::Columnar::ColumnArray)
+          b2 = Arrow::RecordBatch.new(schema, [
+            Arrow::Utf8ViewArray.from_values(["east", "north", "west"], pool: w2_pool),
+            Arrow::Float64Array.from_values([25.0, 100.0, 20.0], pool: w2_pool),
+            Arrow::Int64Array.from_values([4_i64, 10_i64, 1_i64], pool: w2_pool),
+          ] of Arrow::ColumnArray)
           t2 = s2.register_batches("sales", schema, [b2])
 
           worker1 = Querious::Distributed::FlightWorkerNode.new("worker-1", s1, host: "127.0.0.1", port: 0, exec_ctx: ctx)
@@ -54,9 +54,9 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
             begin
               rows = [] of {String, Float64, Int64}
               sql_batches.each do |batch|
-                reg = batch["region"].as(Querious::Columnar::Utf8ViewArray)
-                amt = batch["amount"].as(Querious::Columnar::Float64Array)
-                qty = batch["qty"].as(Querious::Columnar::Int64Array)
+                reg = batch["region"].as(Arrow::Utf8ViewArray)
+                amt = batch["amount"].as(Arrow::Float64Array)
+                qty = batch["qty"].as(Arrow::Int64Array)
                 batch.row_count.times do |r|
                   rows << {reg[r].not_nil!, amt[r].not_nil!, qty[r].not_nil!}
                 end
@@ -82,9 +82,9 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
             begin
               agg_rows = [] of {String, Float64, Int64}
               agg_batches.each do |batch|
-                reg = batch["region"].as(Querious::Columnar::Utf8ViewArray)
-                tot = batch["total_amount"].as(Querious::Columnar::Float64Array)
-                cnt = batch["total_cnt"].as(Querious::Columnar::Int64Array)
+                reg = batch["region"].as(Arrow::Utf8ViewArray)
+                tot = batch["total_amount"].as(Arrow::Float64Array)
+                cnt = batch["total_cnt"].as(Arrow::Int64Array)
                 batch.row_count.times do |r|
                   agg_rows << {reg[r].not_nil!, tot[r].not_nil!, cnt[r].not_nil!}
                 end
@@ -104,15 +104,15 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
 
             # 4. Ship a Substrait Protobuf LogicalPlan to both workers over Arrow Flight
             plan_session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: coord_pool))
-            plan_session.register_batches("sales", schema, [] of Querious::Columnar::RecordBatch)
+            plan_session.register_batches("sales", schema, [] of Arrow::RecordBatch)
             logical_plan = plan_session.sql("SELECT region, amount FROM sales WHERE qty >= 3").build
 
             sub_batches = coord.execute_substrait_on_workers(logical_plan, coord_pool)
             begin
               sub_rows = [] of {String, Float64}
               sub_batches.each do |batch|
-                reg = batch["region"].as(Querious::Columnar::Utf8ViewArray)
-                amt = batch["amount"].as(Querious::Columnar::Float64Array)
+                reg = batch["region"].as(Arrow::Utf8ViewArray)
+                amt = batch["amount"].as(Arrow::Float64Array)
                 batch.row_count.times do |r|
                   sub_rows << {reg[r].not_nil!, amt[r].not_nil!}
                 end
@@ -141,7 +141,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
               total_shuffled_rows = 0
               parts.each_with_index do |p_batches, pid|
                 p_batches.each do |batch|
-                  reg = batch["region"].as(Querious::Columnar::Utf8ViewArray)
+                  reg = batch["region"].as(Arrow::Utf8ViewArray)
                   batch.row_count.times do |r|
                     part_regions[pid] << reg[r].not_nil!
                     total_shuffled_rows += 1
@@ -175,37 +175,37 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
         with_checked_pool do |coord_pool|
           ctx = Fiber::ExecutionContext::Parallel.new("dist-planner-spec", maximum: 4)
 
-          schema = Querious::Columnar::Schema.new([
-            Querious::Columnar::Field.new("tenant_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-            Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
-            Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-            Querious::Columnar::Field.new("user_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-            Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
-            Querious::Columnar::Field.new("unused_blob", Querious::Columnar::DataType.utf8_view, nullable: false),
+          schema = Arrow::Schema.new([
+            Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
+            Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+            Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+            Arrow::Field.new("user_id", Arrow::DataType.utf8_view, nullable: false),
+            Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
+            Arrow::Field.new("unused_blob", Arrow::DataType.utf8_view, nullable: false),
           ])
 
           # Worker 1 rows
           s1 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: w1_pool, execution_context: ctx))
-          b1 = Querious::Columnar::RecordBatch.new(schema, [
-            Querious::Columnar::Utf8ViewArray.from_values(["acme", "acme", "acme", "other"], pool: w1_pool),
-            Querious::Columnar::Int64Array.from_values([1000_i64, 1500_i64, 2000_i64, 1500_i64], pool: w1_pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["east", "east", "west", "east"], pool: w1_pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["u1", "u2", "u3", "u9"], pool: w1_pool),
-            Querious::Columnar::Float64Array.from_values([10.0, 20.0, 100.0, 999.0], pool: w1_pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["x", "x", "x", "x"], pool: w1_pool),
-          ] of Querious::Columnar::ColumnArray)
+          b1 = Arrow::RecordBatch.new(schema, [
+            Arrow::Utf8ViewArray.from_values(["acme", "acme", "acme", "other"], pool: w1_pool),
+            Arrow::Int64Array.from_values([1000_i64, 1500_i64, 2000_i64, 1500_i64], pool: w1_pool),
+            Arrow::Utf8ViewArray.from_values(["east", "east", "west", "east"], pool: w1_pool),
+            Arrow::Utf8ViewArray.from_values(["u1", "u2", "u3", "u9"], pool: w1_pool),
+            Arrow::Float64Array.from_values([10.0, 20.0, 100.0, 999.0], pool: w1_pool),
+            Arrow::Utf8ViewArray.from_values(["x", "x", "x", "x"], pool: w1_pool),
+          ] of Arrow::ColumnArray)
           t1 = s1.register_batches("events", schema, [b1])
 
           # Worker 2 rows
           s2 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: w2_pool, execution_context: ctx))
-          b2 = Querious::Columnar::RecordBatch.new(schema, [
-            Querious::Columnar::Utf8ViewArray.from_values(["acme", "acme", "acme", "acme"], pool: w2_pool),
-            Querious::Columnar::Int64Array.from_values([1200_i64, 1800_i64, 500_i64, 2500_i64], pool: w2_pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["east", "west", "east", "north"], pool: w2_pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["u2", "u4", "u5", "u6"], pool: w2_pool),
-            Querious::Columnar::Float64Array.from_values([30.0, 200.0, 777.0, 50.0], pool: w2_pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["y", "y", "y", "y"], pool: w2_pool),
-          ] of Querious::Columnar::ColumnArray)
+          b2 = Arrow::RecordBatch.new(schema, [
+            Arrow::Utf8ViewArray.from_values(["acme", "acme", "acme", "acme"], pool: w2_pool),
+            Arrow::Int64Array.from_values([1200_i64, 1800_i64, 500_i64, 2500_i64], pool: w2_pool),
+            Arrow::Utf8ViewArray.from_values(["east", "west", "east", "north"], pool: w2_pool),
+            Arrow::Utf8ViewArray.from_values(["u2", "u4", "u5", "u6"], pool: w2_pool),
+            Arrow::Float64Array.from_values([30.0, 200.0, 777.0, 50.0], pool: w2_pool),
+            Arrow::Utf8ViewArray.from_values(["y", "y", "y", "y"], pool: w2_pool),
+          ] of Arrow::ColumnArray)
           t2 = s2.register_batches("events", schema, [b2])
 
           w1 = Querious::Distributed::FlightWorkerNode.new("w1", s1, host: "127.0.0.1", port: 0, exec_ctx: ctx)
@@ -256,19 +256,19 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
               res.batches.size.should eq(1)
               b = res.batches[0]
               b.row_count.should eq(2)
-              b["region"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["west", "east"])
-              b["cnt"].as(Querious::Columnar::Int64Array).to_a.should eq([2_i64, 3_i64])
-              b["total"].as(Querious::Columnar::Float64Array).to_a.should eq([300.0, 60.0])
-              b["mn"].as(Querious::Columnar::Float64Array).to_a.should eq([100.0, 10.0])
-              b["mx"].as(Querious::Columnar::Float64Array).to_a.should eq([200.0, 30.0])
-              b["av"].as(Querious::Columnar::Float64Array).to_a.should eq([150.0, 20.0])
-              b["vp"].as(Querious::Columnar::Float64Array)[0].not_nil!.should be_close(2500.0, 1e-6)
-              b["vp"].as(Querious::Columnar::Float64Array)[1].not_nil!.should be_close(200.0 / 3.0, 1e-6)
-              b["sp"].as(Querious::Columnar::Float64Array)[0].not_nil!.should be_close(50.0, 1e-6)
-              b["sp"].as(Querious::Columnar::Float64Array)[1].not_nil!.should be_close(Math.sqrt(200.0 / 3.0), 1e-6)
-              b["approx_u"].as(Querious::Columnar::Int64Array).to_a.should eq([2_i64, 2_i64])
-              b["p50"].as(Querious::Columnar::Float64Array)[0].not_nil!.should be_close(150.0, 1.0)
-              b["p50"].as(Querious::Columnar::Float64Array)[1].not_nil!.should be_close(20.0, 1.0)
+              b["region"].as(Arrow::Utf8ViewArray).to_a.should eq(["west", "east"])
+              b["cnt"].as(Arrow::Int64Array).to_a.should eq([2_i64, 3_i64])
+              b["total"].as(Arrow::Float64Array).to_a.should eq([300.0, 60.0])
+              b["mn"].as(Arrow::Float64Array).to_a.should eq([100.0, 10.0])
+              b["mx"].as(Arrow::Float64Array).to_a.should eq([200.0, 30.0])
+              b["av"].as(Arrow::Float64Array).to_a.should eq([150.0, 20.0])
+              b["vp"].as(Arrow::Float64Array)[0].not_nil!.should be_close(2500.0, 1e-6)
+              b["vp"].as(Arrow::Float64Array)[1].not_nil!.should be_close(200.0 / 3.0, 1e-6)
+              b["sp"].as(Arrow::Float64Array)[0].not_nil!.should be_close(50.0, 1e-6)
+              b["sp"].as(Arrow::Float64Array)[1].not_nil!.should be_close(Math.sqrt(200.0 / 3.0), 1e-6)
+              b["approx_u"].as(Arrow::Int64Array).to_a.should eq([2_i64, 2_i64])
+              b["p50"].as(Arrow::Float64Array)[0].not_nil!.should be_close(150.0, 1.0)
+              b["p50"].as(Arrow::Float64Array)[1].not_nil!.should be_close(20.0, 1.0)
             ensure
               res.release
             end
@@ -281,8 +281,8 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
             begin
               global_res.plan.stage_kind.should eq(Querious::Distributed::DistributedStageKind::PartialFinalAggregate)
               gb = global_res.batches[0]
-              gb["c"].as(Querious::Columnar::Int64Array).to_a.should eq([6_i64])
-              gb["a"].as(Querious::Columnar::Float64Array)[0].not_nil!.should be_close((10 + 20 + 100 + 30 + 200 + 50) / 6.0, 1e-6)
+              gb["c"].as(Arrow::Int64Array).to_a.should eq([6_i64])
+              gb["a"].as(Arrow::Float64Array)[0].not_nil!.should be_close((10 + 20 + 100 + 30 + 200 + 50) / 6.0, 1e-6)
             ensure
               global_res.release
             end
@@ -296,7 +296,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
               topn_res.plan.stage_kind.should eq(Querious::Distributed::DistributedStageKind::TopN)
               amounts = [] of Float64
               topn_res.batches.each do |tb|
-                arr = tb["amount"].as(Querious::Columnar::Float64Array)
+                arr = tb["amount"].as(Arrow::Float64Array)
                 tb.row_count.times { |i| amounts << arr[i].not_nil! }
               end
               # Sorted desc: [200, 100, 50, 30, 20, 10] -> OFFSET 1 LIMIT 3 => [100, 50, 30]
@@ -314,7 +314,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
               dist_res.plan.stage_kind.should eq(Querious::Distributed::DistributedStageKind::Distinct)
               regions = [] of String
               dist_res.batches.each do |db|
-                arr = db["region"].as(Querious::Columnar::Utf8ViewArray)
+                arr = db["region"].as(Arrow::Utf8ViewArray)
                 db.row_count.times { |i| regions << arr[i].not_nil! }
               end
               regions.should eq(["east", "north", "west"])
@@ -341,31 +341,31 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
   it "executes 3-stage Worker-to-Worker Hash Shuffle across dedicated reduce workers and auto-reaps expired shuffle stages via TTL" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("dist-shuffle-spec", maximum: 4)
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
       ])
 
       # 2 Leaf data workers
       s_leaf1 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      b_leaf1 = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["east", "west", "south"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([10.0, 40.0, 5.0], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      b_leaf1 = Arrow::RecordBatch.new(schema, [
+        Arrow::Utf8ViewArray.from_values(["east", "west", "south"], pool: pool),
+        Arrow::Float64Array.from_values([10.0, 40.0, 5.0], pool: pool),
+      ] of Arrow::ColumnArray)
       t_leaf1 = s_leaf1.register_batches("sales", schema, [b_leaf1])
 
       s_leaf2 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      b_leaf2 = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["east", "north", "west"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([30.0, 100.0, 60.0], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      b_leaf2 = Arrow::RecordBatch.new(schema, [
+        Arrow::Utf8ViewArray.from_values(["east", "north", "west"], pool: pool),
+        Arrow::Float64Array.from_values([30.0, 100.0, 60.0], pool: pool),
+      ] of Arrow::ColumnArray)
       t_leaf2 = s_leaf2.register_batches("sales", schema, [b_leaf2])
 
       # 2 Reduce workers (empty table stub for schema planning; no raw rows!)
       s_red1 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      t_red1 = s_red1.register_batches("sales", schema, [] of Querious::Columnar::RecordBatch)
+      t_red1 = s_red1.register_batches("sales", schema, [] of Arrow::RecordBatch)
       s_red2 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      t_red2 = s_red2.register_batches("sales", schema, [] of Querious::Columnar::RecordBatch)
+      t_red2 = s_red2.register_batches("sales", schema, [] of Arrow::RecordBatch)
 
       leaf1 = Querious::Distributed::FlightWorkerNode.new("leaf-1", s_leaf1, port: 0, exec_ctx: ctx, stage_ttl: 60.milliseconds, reap_interval: 20.milliseconds)
       leaf2 = Querious::Distributed::FlightWorkerNode.new("leaf-2", s_leaf2, port: 0, exec_ctx: ctx, stage_ttl: 60.milliseconds, reap_interval: 20.milliseconds)
@@ -388,10 +388,10 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
         begin
           rows = [] of {String, Float64, Float64, Int64}
           res.batches.each do |b|
-            r_col = b["region"].as(Querious::Columnar::Utf8ViewArray)
-            t_col = b["total"].as(Querious::Columnar::Float64Array)
-            a_col = b["avg_amt"].as(Querious::Columnar::Float64Array)
-            c_col = b["cnt"].as(Querious::Columnar::Int64Array)
+            r_col = b["region"].as(Arrow::Utf8ViewArray)
+            t_col = b["total"].as(Arrow::Float64Array)
+            a_col = b["avg_amt"].as(Arrow::Float64Array)
+            c_col = b["cnt"].as(Arrow::Int64Array)
             b.row_count.times { |i| rows << {r_col[i].not_nil!, t_col[i].not_nil!, a_col[i].not_nil!, c_col[i].not_nil!} }
           end
           rows.should eq([
@@ -409,7 +409,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
         # Simulate coordinator crash leaving an orphan shuffle stage on leaf1 -> TTL reaper frees it!
         orphan_req = Querious::Distributed::StageRequest.new(stage_id: "orphan-stage", sql: "SELECT region, amount FROM sales")
         coord.client_pool.with_client(leaf1.host, leaf1.port) do |c|
-          c.do_action(Querious::Flight::Action.new("execute_stage", orphan_req.to_proto))
+          c.do_action(Arrow::Flight::Action.new("execute_stage", orphan_req.to_proto))
         end
         leaf1.service.active_stage_count.should eq(1)
 
@@ -426,29 +426,29 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
   it "routes hot scans to Ingesters and cold scans once to QueryWorkers via ClusterMembership, with partial-failure Warning resilience" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("dist-cluster-spec", maximum: 4)
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
       ])
 
       # 2 Ingesters (hot data) + 1 QueryWorker (cold storage)
       s_ing1 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      t_ing1 = s_ing1.register_batches("metrics", schema, [Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["east", "west"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([10.0, 20.0], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+      t_ing1 = s_ing1.register_batches("metrics", schema, [Arrow::RecordBatch.new(schema, [
+        Arrow::Utf8ViewArray.from_values(["east", "west"], pool: pool),
+        Arrow::Float64Array.from_values([10.0, 20.0], pool: pool),
+      ] of Arrow::ColumnArray)])
 
       s_ing2 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      t_ing2 = s_ing2.register_batches("metrics", schema, [Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["east"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([30.0], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+      t_ing2 = s_ing2.register_batches("metrics", schema, [Arrow::RecordBatch.new(schema, [
+        Arrow::Utf8ViewArray.from_values(["east"], pool: pool),
+        Arrow::Float64Array.from_values([30.0], pool: pool),
+      ] of Arrow::ColumnArray)])
 
       s_cold = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      t_cold = s_cold.register_batches("metrics", schema, [Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["east", "west"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([100.0, 200.0], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+      t_cold = s_cold.register_batches("metrics", schema, [Arrow::RecordBatch.new(schema, [
+        Arrow::Utf8ViewArray.from_values(["east", "west"], pool: pool),
+        Arrow::Float64Array.from_values([100.0, 200.0], pool: pool),
+      ] of Arrow::ColumnArray)])
 
       w_ing1 = Querious::Distributed::FlightWorkerNode.new("ing-1", s_ing1, port: 0, exec_ctx: ctx, role: Querious::Cluster::NodeRole::Ingester)
       w_ing2 = Querious::Distributed::FlightWorkerNode.new("ing-2", s_ing2, port: 0, exec_ctx: ctx, role: Querious::Cluster::NodeRole::Ingester)
@@ -511,8 +511,8 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
             include_cold: false,
           )
           begin
-            hot_res.batches[0]["region"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["east", "west"])
-            hot_res.batches[0]["s"].as(Querious::Columnar::Float64Array).to_a.should eq([40.0, 20.0])
+            hot_res.batches[0]["region"].as(Arrow::Utf8ViewArray).to_a.should eq(["east", "west"])
+            hot_res.batches[0]["s"].as(Arrow::Float64Array).to_a.should eq([40.0, 20.0])
           ensure
             hot_res.release
           end
@@ -524,9 +524,9 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
             include_cold: true,
           )
           begin
-            hc_res.batches[0]["region"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["east", "west"])
-            hc_res.batches[0]["s"].as(Querious::Columnar::Float64Array).to_a.should eq([140.0, 220.0])
-            hc_res.batches[0]["c"].as(Querious::Columnar::Int64Array).to_a.should eq([3_i64, 2_i64])
+            hc_res.batches[0]["region"].as(Arrow::Utf8ViewArray).to_a.should eq(["east", "west"])
+            hc_res.batches[0]["s"].as(Arrow::Float64Array).to_a.should eq([140.0, 220.0])
+            hc_res.batches[0]["c"].as(Arrow::Int64Array).to_a.should eq([3_i64, 2_i64])
           ensure
             hc_res.release
           end
@@ -545,8 +545,8 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
             partial_res.warnings[0].code.should eq("worker_unavailable")
             partial_res.warnings[0].worker_id.should eq("ing-2")
             # Surviving: ing-1 (east=10, west=20) + qw-cold (east=100, west=200)
-            partial_res.batches[0]["region"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["east", "west"])
-            partial_res.batches[0]["s"].as(Querious::Columnar::Float64Array).to_a.should eq([110.0, 220.0])
+            partial_res.batches[0]["region"].as(Arrow::Utf8ViewArray).to_a.should eq(["east", "west"])
+            partial_res.batches[0]["s"].as(Arrow::Float64Array).to_a.should eq([110.0, 220.0])
           ensure
             partial_res.release
           end
@@ -565,72 +565,72 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("dist-all-ops-spec", maximum: 4)
 
-      sales_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
-        Querious::Columnar::Field.new("order_id", Querious::Columnar::DataType.int64, nullable: false),
+      sales_schema = Arrow::Schema.new([
+        Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
+        Arrow::Field.new("order_id", Arrow::DataType.int64, nullable: false),
       ])
       # Well-known small dimension table ("resources") -> BroadcastHashJoin
-      res_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("tier", Querious::Columnar::DataType.utf8_view, nullable: false),
+      res_schema = Arrow::Schema.new([
+        Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("tier", Arrow::DataType.utf8_view, nullable: false),
       ])
       # Second partitioned fact table ("shipments") -> PartitionedHashJoin
-      ship_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("order_id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("carrier", Querious::Columnar::DataType.utf8_view, nullable: false),
+      ship_schema = Arrow::Schema.new([
+        Arrow::Field.new("order_id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("carrier", Arrow::DataType.utf8_view, nullable: false),
       ])
-      set_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("tag", Querious::Columnar::DataType.utf8_view, nullable: false),
+      set_schema = Arrow::Schema.new([
+        Arrow::Field.new("tag", Arrow::DataType.utf8_view, nullable: false),
       ])
 
       # Worker 1 partitions
       s1 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      t1_sales = s1.register_batches("sales", sales_schema, [Querious::Columnar::RecordBatch.new(sales_schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["east", "west", "east", "south"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([10.0, 50.0, 30.0, 5.0], pool: pool),
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+      t1_sales = s1.register_batches("sales", sales_schema, [Arrow::RecordBatch.new(sales_schema, [
+        Arrow::Utf8ViewArray.from_values(["east", "west", "east", "south"], pool: pool),
+        Arrow::Float64Array.from_values([10.0, 50.0, 30.0, 5.0], pool: pool),
+        Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64], pool: pool),
+      ] of Arrow::ColumnArray)])
       # Notice: worker 1 only has "east" & "south" in `resources`; "west" & "north" live on worker 2!
-      t1_res = s1.register_batches("resources", res_schema, [Querious::Columnar::RecordBatch.new(res_schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["east", "south"], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["T1", "T3"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+      t1_res = s1.register_batches("resources", res_schema, [Arrow::RecordBatch.new(res_schema, [
+        Arrow::Utf8ViewArray.from_values(["east", "south"], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["T1", "T3"], pool: pool),
+      ] of Arrow::ColumnArray)])
       # Notice: shipments for order_ids 2 & 5 live on worker 1 (order 2 is on w1, order 5 is on w2!)
-      t1_ship = s1.register_batches("shipments", ship_schema, [Querious::Columnar::RecordBatch.new(ship_schema, [
-        Querious::Columnar::Int64Array.from_values([2_i64, 5_i64], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["fedex", "ups"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
-      t1_set_a = s1.register_batches("set_a", set_schema, [Querious::Columnar::RecordBatch.new(set_schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["alpha", "beta", "shared"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
-      t1_set_b = s1.register_batches("set_b", set_schema, [Querious::Columnar::RecordBatch.new(set_schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["beta", "gamma"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+      t1_ship = s1.register_batches("shipments", ship_schema, [Arrow::RecordBatch.new(ship_schema, [
+        Arrow::Int64Array.from_values([2_i64, 5_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["fedex", "ups"], pool: pool),
+      ] of Arrow::ColumnArray)])
+      t1_set_a = s1.register_batches("set_a", set_schema, [Arrow::RecordBatch.new(set_schema, [
+        Arrow::Utf8ViewArray.from_values(["alpha", "beta", "shared"], pool: pool),
+      ] of Arrow::ColumnArray)])
+      t1_set_b = s1.register_batches("set_b", set_schema, [Arrow::RecordBatch.new(set_schema, [
+        Arrow::Utf8ViewArray.from_values(["beta", "gamma"], pool: pool),
+      ] of Arrow::ColumnArray)])
 
       # Worker 2 partitions
       s2 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      t2_sales = s2.register_batches("sales", sales_schema, [Querious::Columnar::RecordBatch.new(sales_schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["east", "north", "west"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([25.0, 100.0, 20.0], pool: pool),
-        Querious::Columnar::Int64Array.from_values([5_i64, 6_i64, 7_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
-      t2_res = s2.register_batches("resources", res_schema, [Querious::Columnar::RecordBatch.new(res_schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["west", "north"], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["T2", "T1"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+      t2_sales = s2.register_batches("sales", sales_schema, [Arrow::RecordBatch.new(sales_schema, [
+        Arrow::Utf8ViewArray.from_values(["east", "north", "west"], pool: pool),
+        Arrow::Float64Array.from_values([25.0, 100.0, 20.0], pool: pool),
+        Arrow::Int64Array.from_values([5_i64, 6_i64, 7_i64], pool: pool),
+      ] of Arrow::ColumnArray)])
+      t2_res = s2.register_batches("resources", res_schema, [Arrow::RecordBatch.new(res_schema, [
+        Arrow::Utf8ViewArray.from_values(["west", "north"], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["T2", "T1"], pool: pool),
+      ] of Arrow::ColumnArray)])
       # Notice: shipment for order_id 1 (from w1!) and 99 (unmatched!) live on worker 2
-      t2_ship = s2.register_batches("shipments", ship_schema, [Querious::Columnar::RecordBatch.new(ship_schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64, 99_i64], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["dhl", "usps"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
-      t2_set_a = s2.register_batches("set_a", set_schema, [Querious::Columnar::RecordBatch.new(set_schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["beta", "delta"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+      t2_ship = s2.register_batches("shipments", ship_schema, [Arrow::RecordBatch.new(ship_schema, [
+        Arrow::Int64Array.from_values([1_i64, 99_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["dhl", "usps"], pool: pool),
+      ] of Arrow::ColumnArray)])
+      t2_set_a = s2.register_batches("set_a", set_schema, [Arrow::RecordBatch.new(set_schema, [
+        Arrow::Utf8ViewArray.from_values(["beta", "delta"], pool: pool),
+      ] of Arrow::ColumnArray)])
       # Notice: "shared" in set_b lives on worker 2 while "shared" in set_a lives on worker 1!
-      t2_set_b = s2.register_batches("set_b", set_schema, [Querious::Columnar::RecordBatch.new(set_schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["shared", "omega"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+      t2_set_b = s2.register_batches("set_b", set_schema, [Arrow::RecordBatch.new(set_schema, [
+        Arrow::Utf8ViewArray.from_values(["shared", "omega"], pool: pool),
+      ] of Arrow::ColumnArray)])
 
       # 2 Reduce workers (schema stubs only, no raw data)
       s_r1 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
@@ -663,9 +663,9 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
           bcast_res.plan.stage_kind.should eq(Querious::Distributed::DistributedStageKind::BroadcastHashJoin)
           rows = [] of {Int64, String, String}
           bcast_res.batches.each do |b|
-            oid = b["order_id"].as(Querious::Columnar::Int64Array)
-            reg = b["region"].as(Querious::Columnar::Utf8ViewArray)
-            tier = b["tier"].as(Querious::Columnar::Utf8ViewArray)
+            oid = b["order_id"].as(Arrow::Int64Array)
+            reg = b["region"].as(Arrow::Utf8ViewArray)
+            tier = b["tier"].as(Arrow::Utf8ViewArray)
             b.row_count.times { |i| rows << {oid[i].not_nil!, reg[i].not_nil!, tier[i].not_nil!} }
           end
           rows.should eq([
@@ -690,9 +690,9 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
           pjoin_res.plan.stage_kind.should eq(Querious::Distributed::DistributedStageKind::PartitionedHashJoin)
           rows = [] of {Int64, String, String}
           pjoin_res.batches.each do |b|
-            oid = b["order_id"].as(Querious::Columnar::Int64Array)
-            reg = b["region"].as(Querious::Columnar::Utf8ViewArray)
-            car = b["carrier"].as(Querious::Columnar::Utf8ViewArray)
+            oid = b["order_id"].as(Arrow::Int64Array)
+            reg = b["region"].as(Arrow::Utf8ViewArray)
+            car = b["carrier"].as(Arrow::Utf8ViewArray)
             b.row_count.times { |i| rows << {oid[i].not_nil!, reg[i].not_nil!, car[i].not_nil!} }
           end
           # Cross-worker matches: order 1 (w1 sales + w2 ship), order 2 (w1 + w1), order 5 (w2 sales + w1 ship)!
@@ -714,9 +714,9 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
           rjoin_res.plan.stage_kind.should eq(Querious::Distributed::DistributedStageKind::PartitionedHashJoin)
           rows = [] of {Int64, String, String?}
           rjoin_res.batches.each do |b|
-            oid = b[0].as(Querious::Columnar::Int64Array)
-            car = b[1].as(Querious::Columnar::Utf8ViewArray)
-            reg = b[2].as(Querious::Columnar::Utf8ViewArray)
+            oid = b[0].as(Arrow::Int64Array)
+            car = b[1].as(Arrow::Utf8ViewArray)
+            reg = b[2].as(Arrow::Utf8ViewArray)
             b.row_count.times { |i| rows << {oid[i].not_nil!, car[i].not_nil!, reg.null?(i) ? nil : reg[i]} }
           end
           rows.should eq([
@@ -738,7 +738,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
           gsort_res.plan.stage_kind.should eq(Querious::Distributed::DistributedStageKind::GlobalSort)
           amts = [] of Float64
           gsort_res.batches.each do |b|
-            a = b["amount"].as(Querious::Columnar::Float64Array)
+            a = b["amount"].as(Arrow::Float64Array)
             b.row_count.times { |i| amts << a[i].not_nil! }
           end
           amts.should eq([100.0, 50.0, 30.0, 25.0, 20.0, 10.0, 5.0])
@@ -769,9 +769,9 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
           pwin_res.plan.hash_key_columns.should_not be_empty
           rows = [] of {String, Float64, Int64}
           pwin_res.batches.each do |b|
-            reg = b["region"].as(Querious::Columnar::Utf8ViewArray)
-            amt = b["amount"].as(Querious::Columnar::Float64Array)
-            rn = b["rn"].as(Querious::Columnar::Int64Array)
+            reg = b["region"].as(Arrow::Utf8ViewArray)
+            amt = b["amount"].as(Arrow::Float64Array)
+            rn = b["rn"].as(Arrow::Int64Array)
             b.row_count.times { |i| rows << {reg[i].not_nil!, amt[i].not_nil!, rn[i].not_nil!} }
           end
           rows.should eq([
@@ -797,7 +797,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
           gwin_res.plan.hash_key_columns.should be_empty
           running = [] of Float64
           gwin_res.batches.each do |b|
-            r = b["running"].as(Querious::Columnar::Float64Array)
+            r = b["running"].as(Arrow::Float64Array)
             b.row_count.times { |i| running << r[i].not_nil! }
           end
           # Amounts ordered by order_id 1..7: [10, 50, 30, 5, 25, 100, 20]
@@ -819,7 +819,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
             set_res.plan.stage_kind.should eq(Querious::Distributed::DistributedStageKind::DistributedSetOp)
             tags = [] of String
             set_res.batches.each do |b|
-              arr = b["tag"].as(Querious::Columnar::Utf8ViewArray)
+              arr = b["tag"].as(Arrow::Utf8ViewArray)
               b.row_count.times { |i| tags << arr[i].not_nil! }
             end
             tags.should eq(expected)
@@ -849,9 +849,9 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
   it "shards cold files disjointly across N QueryWorkers via assign_cold_splits with zero duplicate scanning" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("dist-cold-splits", maximum: 4)
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
       ])
 
       all_files = (0...12).map { |i| "s3://bucket/cold/part-#{i.to_s.rjust(4, '0')}.parquet" }
@@ -860,14 +860,14 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
       cold_tables = [] of Querious::Distributed::ShardedColdTable
       workers = (1..3).map do |w_idx|
         s = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-        file_map = {} of String => Array(Querious::Columnar::RecordBatch)
+        file_map = {} of String => Array(Arrow::RecordBatch)
         all_files.each_with_index do |path, f_idx|
           reg = f_idx.even? ? "east" : "west"
           amt = (f_idx + 1).to_f64 * 10.0
-          file_map[path] = [Querious::Columnar::RecordBatch.new(schema, [
-            Querious::Columnar::Utf8ViewArray.from_values([reg], pool: pool),
-            Querious::Columnar::Float64Array.from_values([amt], pool: pool),
-          ] of Querious::Columnar::ColumnArray)]
+          file_map[path] = [Arrow::RecordBatch.new(schema, [
+            Arrow::Utf8ViewArray.from_values([reg], pool: pool),
+            Arrow::Float64Array.from_values([amt], pool: pool),
+          ] of Arrow::ColumnArray)]
         end
         ct = Querious::Distributed::ShardedColdTable.new(schema, file_map)
         cold_tables << ct
@@ -903,9 +903,9 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
         begin
           # east = even indices (0,2,4,6,8,10) -> amounts 10+30+50+70+90+110 = 360.0 (6 files)
           # west = odd  indices (1,3,5,7,9,11) -> amounts 20+40+60+80+100+120 = 420.0 (6 files)
-          agg_res.batches[0]["region"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["east", "west"])
-          agg_res.batches[0]["total"].as(Querious::Columnar::Float64Array).to_a.should eq([360.0, 420.0])
-          agg_res.batches[0]["cnt"].as(Querious::Columnar::Int64Array).to_a.should eq([6_i64, 6_i64])
+          agg_res.batches[0]["region"].as(Arrow::Utf8ViewArray).to_a.should eq(["east", "west"])
+          agg_res.batches[0]["total"].as(Arrow::Float64Array).to_a.should eq([360.0, 420.0])
+          agg_res.batches[0]["cnt"].as(Arrow::Int64Array).to_a.should eq([6_i64, 6_i64])
 
           # ZERO duplicate scanning: across all 3 workers, each of the 12 files was scanned ONCE!
           scanned = cold_tables.flat_map(&.scanned_files)
@@ -947,27 +947,27 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
       dm2 = Querious::DiskManager.new
 
       begin
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
         ])
 
         # Build multiple batches per worker so shuffle buffers exceed the tiny 256-byte budget!
         s1 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
         b1s = (0...5).map do |i|
-          Querious::Columnar::RecordBatch.new(schema, [
-            Querious::Columnar::Utf8ViewArray.from_values(["east", "west", "north", "south"], pool: pool),
-            Querious::Columnar::Float64Array.from_values([10.0 + i, 20.0 + i, 30.0 + i, 40.0 + i], pool: pool),
-          ] of Querious::Columnar::ColumnArray)
+          Arrow::RecordBatch.new(schema, [
+            Arrow::Utf8ViewArray.from_values(["east", "west", "north", "south"], pool: pool),
+            Arrow::Float64Array.from_values([10.0 + i, 20.0 + i, 30.0 + i, 40.0 + i], pool: pool),
+          ] of Arrow::ColumnArray)
         end
         t1 = s1.register_batches("sales", schema, b1s)
 
         s2 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
         b2s = (0...5).map do |i|
-          Querious::Columnar::RecordBatch.new(schema, [
-            Querious::Columnar::Utf8ViewArray.from_values(["east", "west", "north", "south"], pool: pool),
-            Querious::Columnar::Float64Array.from_values([100.0 + i, 200.0 + i, 300.0 + i, 400.0 + i], pool: pool),
-          ] of Querious::Columnar::ColumnArray)
+          Arrow::RecordBatch.new(schema, [
+            Arrow::Utf8ViewArray.from_values(["east", "west", "north", "south"], pool: pool),
+            Arrow::Float64Array.from_values([100.0 + i, 200.0 + i, 300.0 + i, 400.0 + i], pool: pool),
+          ] of Arrow::ColumnArray)
         end
         t2 = s2.register_batches("sales", schema, b2s)
 
@@ -1008,8 +1008,8 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
             part_keys = Array(Set(String)).new(2) { Set(String).new }
             parts.each_with_index do |p_batches, pid|
               p_batches.each do |b|
-                r_col = b["region"].as(Querious::Columnar::Utf8ViewArray)
-                a_col = b["amount"].as(Querious::Columnar::Float64Array)
+                r_col = b["region"].as(Arrow::Utf8ViewArray)
+                a_col = b["amount"].as(Arrow::Float64Array)
                 b.row_count.times do |r|
                   part_keys[pid] << r_col[r].not_nil!
                   sum_amt += a_col[r].not_nil!
@@ -1038,7 +1038,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
             hash_key_columns: [0],
           )
           coord.client_pool.with_client(w1.host, w1.port) do |c|
-            c.do_action(Querious::Flight::Action.new("execute_stage", orphan.to_proto))
+            c.do_action(Arrow::Flight::Action.new("execute_stage", orphan.to_proto))
           end
           dm1.active_spill_files.should be > 0_i64
 
@@ -1079,16 +1079,16 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
       unaligned_wins[2].aligned?.should be_false
 
       # 2. Unit-check LRU QueryResultCache byte cap, safety lag, eviction, & zero leaks
-      lru_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+      lru_schema = Arrow::Schema.new([
+        Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
       ])
       # Each 64-row Int64 batch is 512 bytes; max_bytes = 1100 holds at most 2 entries!
       lru = Querious::Distributed::QueryResultCache.new(max_bytes: 1100_i64, cache_safety_lag: 5.minutes)
       now_ns = base_ns + 4_i64 * hour_ns
       begin
-        b_a = Querious::Columnar::RecordBatch.new(lru_schema, [Querious::Columnar::Int64Array.from_values(Array(Int64).new(64, 1_i64), pool: pool)] of Querious::Columnar::ColumnArray)
-        b_b = Querious::Columnar::RecordBatch.new(lru_schema, [Querious::Columnar::Int64Array.from_values(Array(Int64).new(64, 2_i64), pool: pool)] of Querious::Columnar::ColumnArray)
-        b_c = Querious::Columnar::RecordBatch.new(lru_schema, [Querious::Columnar::Int64Array.from_values(Array(Int64).new(64, 3_i64), pool: pool)] of Querious::Columnar::ColumnArray)
+        b_a = Arrow::RecordBatch.new(lru_schema, [Arrow::Int64Array.from_values(Array(Int64).new(64, 1_i64), pool: pool)] of Arrow::ColumnArray)
+        b_b = Arrow::RecordBatch.new(lru_schema, [Arrow::Int64Array.from_values(Array(Int64).new(64, 2_i64), pool: pool)] of Arrow::ColumnArray)
+        b_c = Arrow::RecordBatch.new(lru_schema, [Arrow::Int64Array.from_values(Array(Int64).new(64, 3_i64), pool: pool)] of Arrow::ColumnArray)
         begin
           k1 = Querious::Distributed::QueryCacheKey.new("t1", 100_u64, base_ns, base_ns + hour_ns)
           k2 = Querious::Distributed::QueryCacheKey.new("t1", 100_u64, base_ns + hour_ns, base_ns + 2_i64 * hour_ns)
@@ -1125,10 +1125,10 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
       end
 
       # 3. End-to-end QueryFrontend parallel time-range splitting + Partial->Final merge + LRU caching
-      ev_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+      ev_schema = Arrow::Schema.new([
+        Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
       ])
 
       # 4 hourly buckets across 2 workers:
@@ -1137,28 +1137,28 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
       #   h2 [base+2h, base+3h): west=50 (w1), east=60 (w2)  [historical -> cached]
       #   h3 [base+3h, base+4h): east=70 (w1), west=80 (w2)  [recent within safety_lag -> NOT cached]
       s1 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      t1 = s1.register_batches("events", ev_schema, [Querious::Columnar::RecordBatch.new(ev_schema, [
-        Querious::Columnar::Int64Array.from_values([
+      t1 = s1.register_batches("events", ev_schema, [Arrow::RecordBatch.new(ev_schema, [
+        Arrow::Int64Array.from_values([
           base_ns + 100_i64,
           base_ns + hour_ns + 100_i64,
           base_ns + 2_i64 * hour_ns + 100_i64,
           base_ns + 3_i64 * hour_ns + 100_i64,
         ], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["east", "east", "west", "east"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([10.0, 30.0, 50.0, 70.0], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+        Arrow::Utf8ViewArray.from_values(["east", "east", "west", "east"], pool: pool),
+        Arrow::Float64Array.from_values([10.0, 30.0, 50.0, 70.0], pool: pool),
+      ] of Arrow::ColumnArray)])
 
       s2 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      t2 = s2.register_batches("events", ev_schema, [Querious::Columnar::RecordBatch.new(ev_schema, [
-        Querious::Columnar::Int64Array.from_values([
+      t2 = s2.register_batches("events", ev_schema, [Arrow::RecordBatch.new(ev_schema, [
+        Arrow::Int64Array.from_values([
           base_ns + 200_i64,
           base_ns + hour_ns + 200_i64,
           base_ns + 2_i64 * hour_ns + 200_i64,
           base_ns + 3_i64 * hour_ns + 200_i64,
         ], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["west", "east", "east", "west"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([20.0, 40.0, 60.0, 80.0], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+        Arrow::Utf8ViewArray.from_values(["west", "east", "east", "west"], pool: pool),
+        Arrow::Float64Array.from_values([20.0, 40.0, 60.0, 80.0], pool: pool),
+      ] of Arrow::ColumnArray)])
 
       w1 = Querious::Distributed::FlightWorkerNode.new("fe-w1", s1, port: 0, exec_ctx: ctx)
       w2 = Querious::Distributed::FlightWorkerNode.new("fe-w2", s2, port: 0, exec_ctx: ctx)
@@ -1193,11 +1193,11 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
 
           # east: 10+30+40+60+70 = 210 (cnt=5, avg=42.0); west: 20+50+80 = 150 (cnt=3, avg=50.0)
           b = q1.batches[0]
-          b["region"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["east", "west"])
-          b["total"].as(Querious::Columnar::Float64Array).to_a.should eq([210.0, 150.0])
-          b["cnt"].as(Querious::Columnar::Int64Array).to_a.should eq([5_i64, 3_i64])
-          b["av"].as(Querious::Columnar::Float64Array)[0].not_nil!.should be_close(42.0, 1e-6)
-          b["av"].as(Querious::Columnar::Float64Array)[1].not_nil!.should be_close(50.0, 1e-6)
+          b["region"].as(Arrow::Utf8ViewArray).to_a.should eq(["east", "west"])
+          b["total"].as(Arrow::Float64Array).to_a.should eq([210.0, 150.0])
+          b["cnt"].as(Arrow::Int64Array).to_a.should eq([5_i64, 3_i64])
+          b["av"].as(Arrow::Float64Array)[0].not_nil!.should be_close(42.0, 1e-6)
+          b["av"].as(Arrow::Float64Array)[1].not_nil!.should be_close(50.0, 1e-6)
         ensure
           q1.release
         end
@@ -1218,9 +1218,9 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
           q2.cache_misses.should eq(1)
           frontend.cache.hit_count.should eq(3_i64)
           b2 = q2.batches[0]
-          b2["region"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["east", "west"])
-          b2["total"].as(Querious::Columnar::Float64Array).to_a.should eq([210.0, 150.0])
-          b2["cnt"].as(Querious::Columnar::Int64Array).to_a.should eq([5_i64, 3_i64])
+          b2["region"].as(Arrow::Utf8ViewArray).to_a.should eq(["east", "west"])
+          b2["total"].as(Arrow::Float64Array).to_a.should eq([210.0, 150.0])
+          b2["cnt"].as(Arrow::Int64Array).to_a.should eq([5_i64, 3_i64])
         ensure
           q2.release
         end
@@ -1267,14 +1267,14 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
       k_a1.should_not eq(k_a3)
       k_a2.should_not eq(k_a3)
 
-      c_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+      c_schema = Arrow::Schema.new([
+        Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
       ])
       cache = Querious::Distributed::QueryResultCache.new(max_bytes: 1_048_576_i64, cache_safety_lag: 5.minutes)
       begin
-        b1 = Querious::Columnar::RecordBatch.new(c_schema, [Querious::Columnar::Int64Array.from_values([1_i64], pool: pool)] of Querious::Columnar::ColumnArray)
-        b2 = Querious::Columnar::RecordBatch.new(c_schema, [Querious::Columnar::Int64Array.from_values([2_i64], pool: pool)] of Querious::Columnar::ColumnArray)
-        b3 = Querious::Columnar::RecordBatch.new(c_schema, [Querious::Columnar::Int64Array.from_values([3_i64], pool: pool)] of Querious::Columnar::ColumnArray)
+        b1 = Arrow::RecordBatch.new(c_schema, [Arrow::Int64Array.from_values([1_i64], pool: pool)] of Arrow::ColumnArray)
+        b2 = Arrow::RecordBatch.new(c_schema, [Arrow::Int64Array.from_values([2_i64], pool: pool)] of Arrow::ColumnArray)
+        b3 = Arrow::RecordBatch.new(c_schema, [Arrow::Int64Array.from_values([3_i64], pool: pool)] of Arrow::ColumnArray)
         begin
           cache.put(k_a1, c_schema, [b1], now_ns: now_ns).should be_true
           cache.put(k_a2, c_schema, [b2], now_ns: now_ns).should be_true
@@ -1287,7 +1287,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
           cache.get(k_a1).should be_nil
           cache.get(k_a2).should be_nil
           got_b = cache.get(k_b1).not_nil!
-          got_b[1][0]["v"].as(Querious::Columnar::Int64Array).to_a.should eq([3_i64])
+          got_b[1][0]["v"].as(Arrow::Int64Array).to_a.should eq([3_i64])
           got_b[1].each(&.release)
 
           cache.invalidate_tenant("tenant-b").should eq(1)
@@ -1303,56 +1303,56 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
       end
 
       # 2. Live QueryFrontend tests across 2 hot workers + 1 cold worker
-      ev_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("ingest_ts", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+      ev_schema = Arrow::Schema.new([
+        Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("ingest_ts", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
       ])
-      set_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("tag", Querious::Columnar::DataType.utf8_view, nullable: false),
+      set_schema = Arrow::Schema.new([
+        Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("tag", Arrow::DataType.utf8_view, nullable: false),
       ])
 
       s1 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      t1 = s1.register_batches("events", ev_schema, [Querious::Columnar::RecordBatch.new(ev_schema, [
-        Querious::Columnar::Int64Array.from_values([base_ns + 100_i64, base_ns + hour_ns + 100_i64, base_ns + 2_i64 * hour_ns + 100_i64], pool: pool),
-        Querious::Columnar::Int64Array.from_values([base_ns + 100_i64, base_ns + 100_i64, base_ns + 100_i64], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["east", "west", "east"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([10.0, 20.0, 30.0], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
-      ta1 = s1.register_batches("set_a", set_schema, [Querious::Columnar::RecordBatch.new(set_schema, [
-        Querious::Columnar::Int64Array.from_values([base_ns + 100_i64, base_ns + hour_ns + 100_i64], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["alpha", "beta"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
-      tb1 = s1.register_batches("set_b", set_schema, [Querious::Columnar::RecordBatch.new(set_schema, [
-        Querious::Columnar::Int64Array.from_values([base_ns + hour_ns + 200_i64], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["alpha"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+      t1 = s1.register_batches("events", ev_schema, [Arrow::RecordBatch.new(ev_schema, [
+        Arrow::Int64Array.from_values([base_ns + 100_i64, base_ns + hour_ns + 100_i64, base_ns + 2_i64 * hour_ns + 100_i64], pool: pool),
+        Arrow::Int64Array.from_values([base_ns + 100_i64, base_ns + 100_i64, base_ns + 100_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["east", "west", "east"], pool: pool),
+        Arrow::Float64Array.from_values([10.0, 20.0, 30.0], pool: pool),
+      ] of Arrow::ColumnArray)])
+      ta1 = s1.register_batches("set_a", set_schema, [Arrow::RecordBatch.new(set_schema, [
+        Arrow::Int64Array.from_values([base_ns + 100_i64, base_ns + hour_ns + 100_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["alpha", "beta"], pool: pool),
+      ] of Arrow::ColumnArray)])
+      tb1 = s1.register_batches("set_b", set_schema, [Arrow::RecordBatch.new(set_schema, [
+        Arrow::Int64Array.from_values([base_ns + hour_ns + 200_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["alpha"], pool: pool),
+      ] of Arrow::ColumnArray)])
 
       s2 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      t2 = s2.register_batches("events", ev_schema, [Querious::Columnar::RecordBatch.new(ev_schema, [
-        Querious::Columnar::Int64Array.from_values([base_ns + 200_i64, base_ns + hour_ns + 200_i64, base_ns + 2_i64 * hour_ns + 200_i64], pool: pool),
-        Querious::Columnar::Int64Array.from_values([base_ns + 200_i64, base_ns + 200_i64, base_ns + 200_i64], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["west", "east", "west"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([40.0, 50.0, 60.0], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
-      ta2 = s2.register_batches("set_a", set_schema, [Querious::Columnar::RecordBatch.new(set_schema, [
-        Querious::Columnar::Int64Array.from_values([base_ns + 2_i64 * hour_ns + 100_i64], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["gamma"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
-      tb2 = s2.register_batches("set_b", set_schema, [Querious::Columnar::RecordBatch.new(set_schema, [
-        Querious::Columnar::Int64Array.from_values([base_ns + 2_i64 * hour_ns + 200_i64], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["delta"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+      t2 = s2.register_batches("events", ev_schema, [Arrow::RecordBatch.new(ev_schema, [
+        Arrow::Int64Array.from_values([base_ns + 200_i64, base_ns + hour_ns + 200_i64, base_ns + 2_i64 * hour_ns + 200_i64], pool: pool),
+        Arrow::Int64Array.from_values([base_ns + 200_i64, base_ns + 200_i64, base_ns + 200_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["west", "east", "west"], pool: pool),
+        Arrow::Float64Array.from_values([40.0, 50.0, 60.0], pool: pool),
+      ] of Arrow::ColumnArray)])
+      ta2 = s2.register_batches("set_a", set_schema, [Arrow::RecordBatch.new(set_schema, [
+        Arrow::Int64Array.from_values([base_ns + 2_i64 * hour_ns + 100_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["gamma"], pool: pool),
+      ] of Arrow::ColumnArray)])
+      tb2 = s2.register_batches("set_b", set_schema, [Arrow::RecordBatch.new(set_schema, [
+        Arrow::Int64Array.from_values([base_ns + 2_i64 * hour_ns + 200_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["delta"], pool: pool),
+      ] of Arrow::ColumnArray)])
 
       s_cold = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      t_cold = s_cold.register_batches("events", ev_schema, [Querious::Columnar::RecordBatch.new(ev_schema, [
-        Querious::Columnar::Int64Array.from_values([base_ns + 300_i64], pool: pool),
-        Querious::Columnar::Int64Array.from_values([base_ns + 300_i64], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["east"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([1000.0], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+      t_cold = s_cold.register_batches("events", ev_schema, [Arrow::RecordBatch.new(ev_schema, [
+        Arrow::Int64Array.from_values([base_ns + 300_i64], pool: pool),
+        Arrow::Int64Array.from_values([base_ns + 300_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["east"], pool: pool),
+        Arrow::Float64Array.from_values([1000.0], pool: pool),
+      ] of Arrow::ColumnArray)])
 
       w1 = Querious::Distributed::FlightWorkerNode.new("rg3-fe-1", s1, port: 0, exec_ctx: ctx, role: Querious::Cluster::NodeRole::Ingester)
       w2 = Querious::Distributed::FlightWorkerNode.new("rg3-fe-2", s2, port: 0, exec_ctx: ctx, role: Querious::Cluster::NodeRole::Ingester)
@@ -1386,7 +1386,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
         )
         begin
           r_ts.cache_hits.should eq(0)
-          r_ts.batches[0]["s"].as(Querious::Columnar::Float64Array).to_a.should eq([50.0]) # 10 + 40
+          r_ts.batches[0]["s"].as(Arrow::Float64Array).to_a.should eq([50.0]) # 10 + 40
         ensure
           r_ts.release
         end
@@ -1403,7 +1403,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
         )
         begin
           r_ingest.cache_hits.should eq(0)
-          r_ingest.batches[0]["s"].as(Querious::Columnar::Float64Array).to_a.should eq([210.0]) # all 6 hot rows
+          r_ingest.batches[0]["s"].as(Arrow::Float64Array).to_a.should eq([210.0]) # all 6 hot rows
         ensure
           r_ingest.release
         end
@@ -1420,7 +1420,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
         )
         begin
           r_cold.cache_hits.should eq(0)
-          r_cold.batches[0]["s"].as(Querious::Columnar::Float64Array).to_a.should eq([1050.0]) # 10 + 40 + 1000
+          r_cold.batches[0]["s"].as(Arrow::Float64Array).to_a.should eq([1050.0]) # 10 + 40 + 1000
         ensure
           r_cold.release
         end
@@ -1462,7 +1462,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
           win_res.windows.size.should eq(1)
           rns = [] of Int64
           win_res.batches.each do |b|
-            arr = b["rn"].as(Querious::Columnar::Int64Array)
+            arr = b["rn"].as(Arrow::Int64Array)
             b.row_count.times { |r| rns << arr[r].not_nil! }
           end
           rns.should eq([1_i64, 2_i64, 3_i64, 4_i64, 5_i64, 6_i64])
@@ -1485,7 +1485,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
           except_res.windows.size.should eq(1)
           tags = [] of String
           except_res.batches.each do |b|
-            arr = b["tag"].as(Querious::Columnar::Utf8ViewArray)
+            arr = b["tag"].as(Arrow::Utf8ViewArray)
             b.row_count.times { |r| tags << arr[r].not_nil! }
           end
           tags.should eq(["beta", "gamma"])
@@ -1505,24 +1505,24 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("dist-rg3-bcast-retry", maximum: 4)
 
-      sales_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("res_id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+      sales_schema = Arrow::Schema.new([
+        Arrow::Field.new("res_id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
       ])
-      res_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("res_id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
+      res_schema = Arrow::Schema.new([
+        Arrow::Field.new("res_id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
       ])
 
       s1 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      t_sales = s1.register_batches("sales", sales_schema, [Querious::Columnar::RecordBatch.new(sales_schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
-        Querious::Columnar::Float64Array.from_values([10.0, 25.0], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
-      t_res = s1.register_batches("resources", res_schema, [Querious::Columnar::RecordBatch.new(res_schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["auth", "billing"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+      t_sales = s1.register_batches("sales", sales_schema, [Arrow::RecordBatch.new(sales_schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+        Arrow::Float64Array.from_values([10.0, 25.0], pool: pool),
+      ] of Arrow::ColumnArray)])
+      t_res = s1.register_batches("resources", res_schema, [Arrow::RecordBatch.new(res_schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["auth", "billing"], pool: pool),
+      ] of Arrow::ColumnArray)])
 
       worker = Querious::Distributed::FlightWorkerNode.new("bcast-w1", s1, port: 0, exec_ctx: ctx)
       worker.start
@@ -1598,8 +1598,8 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
           doput_dropped.get.should be_true
           res.plan.stage_kind.should eq(Querious::Distributed::DistributedStageKind::BroadcastHashJoin)
           res.row_count.should eq(2_i64)
-          res.batches[0]["service"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["auth", "billing"])
-          res.batches[0]["amount"].as(Querious::Columnar::Float64Array).to_a.should eq([10.0, 25.0])
+          res.batches[0]["service"].as(Arrow::Utf8ViewArray).to_a.should eq(["auth", "billing"])
+          res.batches[0]["amount"].as(Arrow::Float64Array).to_a.should eq([10.0, 25.0])
         ensure
           res.release
         end
@@ -1618,52 +1618,52 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("dist-rg3-planner", maximum: 4)
 
-      a_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("va", Querious::Columnar::DataType.int64, nullable: false),
+      a_schema = Arrow::Schema.new([
+        Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("va", Arrow::DataType.int64, nullable: false),
       ])
-      b_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("vb", Querious::Columnar::DataType.int64, nullable: false),
+      b_schema = Arrow::Schema.new([
+        Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("vb", Arrow::DataType.int64, nullable: false),
       ])
-      c_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("vc", Querious::Columnar::DataType.int64, nullable: false),
+      c_schema = Arrow::Schema.new([
+        Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("vc", Arrow::DataType.int64, nullable: false),
       ])
 
       s1 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      ta1 = s1.register_batches("tbl_a", a_schema, [Querious::Columnar::RecordBatch.new(a_schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
-        Querious::Columnar::Int64Array.from_values([100_i64, 500_i64], pool: pool),
-        Querious::Columnar::Int64Array.from_values([10_i64, 20_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
-      tb1 = s1.register_batches("tbl_b", b_schema, [Querious::Columnar::RecordBatch.new(b_schema, [
-        Querious::Columnar::Int64Array.from_values([2_i64], pool: pool),
-        Querious::Columnar::Int64Array.from_values([100_i64], pool: pool), # |500 - 100| = 400 > 10!
-        Querious::Columnar::Int64Array.from_values([200_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
-      tc1 = s1.register_batches("tbl_c", c_schema, [Querious::Columnar::RecordBatch.new(c_schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64], pool: pool),
-        Querious::Columnar::Int64Array.from_values([1000_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+      ta1 = s1.register_batches("tbl_a", a_schema, [Arrow::RecordBatch.new(a_schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+        Arrow::Int64Array.from_values([100_i64, 500_i64], pool: pool),
+        Arrow::Int64Array.from_values([10_i64, 20_i64], pool: pool),
+      ] of Arrow::ColumnArray)])
+      tb1 = s1.register_batches("tbl_b", b_schema, [Arrow::RecordBatch.new(b_schema, [
+        Arrow::Int64Array.from_values([2_i64], pool: pool),
+        Arrow::Int64Array.from_values([100_i64], pool: pool), # |500 - 100| = 400 > 10!
+        Arrow::Int64Array.from_values([200_i64], pool: pool),
+      ] of Arrow::ColumnArray)])
+      tc1 = s1.register_batches("tbl_c", c_schema, [Arrow::RecordBatch.new(c_schema, [
+        Arrow::Int64Array.from_values([1_i64], pool: pool),
+        Arrow::Int64Array.from_values([1000_i64], pool: pool),
+      ] of Arrow::ColumnArray)])
 
       s2 = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      ta2 = s2.register_batches("tbl_a", a_schema, [Querious::Columnar::RecordBatch.new(a_schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64], pool: pool),
-        Querious::Columnar::Int64Array.from_values([105_i64], pool: pool),
-        Querious::Columnar::Int64Array.from_values([30_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
-      tb2 = s2.register_batches("tbl_b", b_schema, [Querious::Columnar::RecordBatch.new(b_schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64], pool: pool),
-        Querious::Columnar::Int64Array.from_values([102_i64], pool: pool), # within [-10, +10] of 100 and 105!
-        Querious::Columnar::Int64Array.from_values([100_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
-      tc2 = s2.register_batches("tbl_c", c_schema, [Querious::Columnar::RecordBatch.new(c_schema, [
-        Querious::Columnar::Int64Array.from_values([2_i64], pool: pool),
-        Querious::Columnar::Int64Array.from_values([2000_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)])
+      ta2 = s2.register_batches("tbl_a", a_schema, [Arrow::RecordBatch.new(a_schema, [
+        Arrow::Int64Array.from_values([1_i64], pool: pool),
+        Arrow::Int64Array.from_values([105_i64], pool: pool),
+        Arrow::Int64Array.from_values([30_i64], pool: pool),
+      ] of Arrow::ColumnArray)])
+      tb2 = s2.register_batches("tbl_b", b_schema, [Arrow::RecordBatch.new(b_schema, [
+        Arrow::Int64Array.from_values([1_i64], pool: pool),
+        Arrow::Int64Array.from_values([102_i64], pool: pool), # within [-10, +10] of 100 and 105!
+        Arrow::Int64Array.from_values([100_i64], pool: pool),
+      ] of Arrow::ColumnArray)])
+      tc2 = s2.register_batches("tbl_c", c_schema, [Arrow::RecordBatch.new(c_schema, [
+        Arrow::Int64Array.from_values([2_i64], pool: pool),
+        Arrow::Int64Array.from_values([2000_i64], pool: pool),
+      ] of Arrow::ColumnArray)])
 
       w1 = Querious::Distributed::FlightWorkerNode.new("pl-w1", s1, port: 0, exec_ctx: ctx)
       w2 = Querious::Distributed::FlightWorkerNode.new("pl-w2", s2, port: 0, exec_ctx: ctx)
@@ -1680,9 +1680,9 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
         begin
           j3_res.plan.stage_kind.should eq(Querious::Distributed::DistributedStageKind::ScanOnly)
           j3_res.row_count.should eq(3_i64)
-          j3_res.batches[0]["va"].as(Querious::Columnar::Int64Array).to_a.should eq([10_i64, 20_i64, 30_i64])
-          j3_res.batches[0]["vb"].as(Querious::Columnar::Int64Array).to_a.should eq([100_i64, 200_i64, 100_i64])
-          j3_res.batches[0]["vc"].as(Querious::Columnar::Int64Array).to_a.should eq([1000_i64, 2000_i64, 1000_i64])
+          j3_res.batches[0]["va"].as(Arrow::Int64Array).to_a.should eq([10_i64, 20_i64, 30_i64])
+          j3_res.batches[0]["vb"].as(Arrow::Int64Array).to_a.should eq([100_i64, 200_i64, 100_i64])
+          j3_res.batches[0]["vc"].as(Arrow::Int64Array).to_a.should eq([1000_i64, 2000_i64, 1000_i64])
         ensure
           j3_res.release
         end
@@ -1694,8 +1694,8 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
         )
         begin
           nested_win_res.plan.worker_plan.is_a?(Querious::Plan::Window).should be_false
-          rns = nested_win_res.batches[0]["rn"].as(Querious::Columnar::Int64Array).to_a
-          rn2s = nested_win_res.batches[0]["rn2"].as(Querious::Columnar::Int64Array).to_a
+          rns = nested_win_res.batches[0]["rn"].as(Arrow::Int64Array).to_a
+          rn2s = nested_win_res.batches[0]["rn2"].as(Arrow::Int64Array).to_a
           rns.should eq([1_i64, 2_i64, 3_i64])
           rn2s.should eq([3_i64, 2_i64, 1_i64])
         ensure
@@ -1715,7 +1715,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
           iv_res.row_count.should eq(2_i64)
           vas = [] of Int64
           iv_res.batches.each do |b|
-            arr = b["va"].as(Querious::Columnar::Int64Array)
+            arr = b["va"].as(Arrow::Int64Array)
             b.row_count.times { |r| vas << arr[r].not_nil! }
           end
           vas.sort.should eq([10_i64, 30_i64])
@@ -1733,9 +1733,9 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
   it "distinguishes nil vs empty assigned_files and never sends unrestricted cold scans to workers absent from worker_splits" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("dist-rg3-empty-splits", maximum: 4)
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
       ])
 
       # 1. AssignedFilesContext distinguishes nil (unrestricted) vs empty Set/Array (0 files!)
@@ -1764,12 +1764,12 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
       cold_tables = [] of Querious::Distributed::ShardedColdTable
 
       make_cold_table = -> do
-        fm = {} of String => Array(Querious::Columnar::RecordBatch)
+        fm = {} of String => Array(Arrow::RecordBatch)
         all_files.each_with_index do |path, idx|
-          fm[path] = [Querious::Columnar::RecordBatch.new(schema, [
-            Querious::Columnar::Utf8ViewArray.from_values([idx.even? ? "east" : "west"], pool: pool),
-            Querious::Columnar::Float64Array.from_values([(idx + 1).to_f64 * 10.0], pool: pool),
-          ] of Querious::Columnar::ColumnArray)]
+          fm[path] = [Arrow::RecordBatch.new(schema, [
+            Arrow::Utf8ViewArray.from_values([idx.even? ? "east" : "west"], pool: pool),
+            Arrow::Float64Array.from_values([(idx + 1).to_f64 * 10.0], pool: pool),
+          ] of Arrow::ColumnArray)]
         end
         ct = Querious::Distributed::ShardedColdTable.new(schema, fm)
         cold_tables << ct
@@ -1803,7 +1803,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
         )
         begin
           agg_one.row_count.should eq(1_i64)
-          agg_one.batches[0]["s"].as(Querious::Columnar::Float64Array).to_a.should eq([10.0])
+          agg_one.batches[0]["s"].as(Arrow::Float64Array).to_a.should eq([10.0])
           cold_tables.flat_map(&.scanned_files).should eq(["f0.parquet"])
         ensure
           agg_one.release
@@ -1819,7 +1819,7 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
         )
         begin
           scan_one.row_count.should eq(1_i64)
-          scan_one.batches[0]["amount"].as(Querious::Columnar::Float64Array).to_a.should eq([20.0])
+          scan_one.batches[0]["amount"].as(Arrow::Float64Array).to_a.should eq([20.0])
           cold_tables.flat_map(&.scanned_files).should eq(["f1.parquet"])
         ensure
           scan_one.release

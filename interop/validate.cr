@@ -12,7 +12,7 @@ def assert_true(cond : Bool, msg : String) : Nil
   raise "ASSERTION FAILED: #{msg}" unless cond
 end
 
-def extract_rows(batches : Array(Columnar::RecordBatch)) : Array(Array(CellValue))
+def extract_rows(batches : Array(Arrow::RecordBatch)) : Array(Array(CellValue))
   rows = [] of Array(CellValue)
   batches.each do |batch|
     sel = batch.selection
@@ -24,18 +24,18 @@ def extract_rows(batches : Array(Columnar::RecordBatch)) : Array(Array(CellValue
           nil.as(CellValue)
         else
           case col
-          when Columnar::Int8Array     then col.raw_value(r).to_i64.as(CellValue)
-          when Columnar::Int16Array    then col.raw_value(r).to_i64.as(CellValue)
-          when Columnar::Int32Array    then col.raw_value(r).to_i64.as(CellValue)
-          when Columnar::Int64Array    then col.raw_value(r).as(CellValue)
-          when Columnar::UInt8Array    then col.raw_value(r).to_u64.as(CellValue)
-          when Columnar::UInt16Array   then col.raw_value(r).to_u64.as(CellValue)
-          when Columnar::UInt32Array   then col.raw_value(r).to_u64.as(CellValue)
-          when Columnar::UInt64Array   then col.raw_value(r).as(CellValue)
-          when Columnar::Float32Array  then col.raw_value(r).to_f64.as(CellValue)
-          when Columnar::Float64Array  then col.raw_value(r).as(CellValue)
-          when Columnar::BooleanArray  then col.raw_value(r).as(CellValue)
-          when Columnar::Utf8ViewArray then String.new(col.raw_bytes(r)).as(CellValue)
+          when Arrow::Int8Array     then col.raw_value(r).to_i64.as(CellValue)
+          when Arrow::Int16Array    then col.raw_value(r).to_i64.as(CellValue)
+          when Arrow::Int32Array    then col.raw_value(r).to_i64.as(CellValue)
+          when Arrow::Int64Array    then col.raw_value(r).as(CellValue)
+          when Arrow::UInt8Array    then col.raw_value(r).to_u64.as(CellValue)
+          when Arrow::UInt16Array   then col.raw_value(r).to_u64.as(CellValue)
+          when Arrow::UInt32Array   then col.raw_value(r).to_u64.as(CellValue)
+          when Arrow::UInt64Array   then col.raw_value(r).as(CellValue)
+          when Arrow::Float32Array  then col.raw_value(r).to_f64.as(CellValue)
+          when Arrow::Float64Array  then col.raw_value(r).as(CellValue)
+          when Arrow::BooleanArray  then col.raw_value(r).as(CellValue)
+          when Arrow::Utf8ViewArray then String.new(col.raw_bytes(r)).as(CellValue)
           else
             raise "Unsupported column array type: #{col.class}"
           end
@@ -160,42 +160,42 @@ struct ResourceRow
   end
 end
 
-def build_orders_batch(schema : Columnar::Schema, rows : Array(OrderRow), pool : Columnar::MemoryPool) : Columnar::RecordBatch
-  Columnar::RecordBatch.new(schema, [
-    Columnar::Int64Array.from_values(rows.map(&.order_id), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Int64Array.from_values(rows.map(&.customer_id), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Utf8ViewArray.from_values(rows.map(&.region), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Utf8ViewArray.from_nullable(rows.map(&.status), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Float64Array.from_nullable(rows.map(&.amount), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Int64Array.from_values(rows.map(&.qty), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Int64Array.from_values(rows.map(&.ts), pool: pool, data_type: Columnar::DataType.timestamp(Columnar::TimeUnit::Millisecond)).as(Columnar::ColumnArray),
+def build_orders_batch(schema : Arrow::Schema, rows : Array(OrderRow), pool : Arrow::MemoryPool) : Arrow::RecordBatch
+  Arrow::RecordBatch.new(schema, [
+    Arrow::Int64Array.from_values(rows.map(&.order_id), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Int64Array.from_values(rows.map(&.customer_id), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Utf8ViewArray.from_values(rows.map(&.region), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Utf8ViewArray.from_nullable(rows.map(&.status), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Float64Array.from_nullable(rows.map(&.amount), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Int64Array.from_values(rows.map(&.qty), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Int64Array.from_values(rows.map(&.ts), pool: pool, data_type: Arrow::DataType.timestamp(Arrow::TimeUnit::Millisecond)).as(Arrow::ColumnArray),
   ])
 end
 
-def build_customers_batch(schema : Columnar::Schema, rows : Array(CustomerRow), pool : Columnar::MemoryPool) : Columnar::RecordBatch
-  Columnar::RecordBatch.new(schema, [
-    Columnar::Int64Array.from_values(rows.map(&.customer_id), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Utf8ViewArray.from_values(rows.map(&.name), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Utf8ViewArray.from_nullable(rows.map(&.segment), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Utf8ViewArray.from_values(rows.map(&.country), pool: pool).as(Columnar::ColumnArray),
+def build_customers_batch(schema : Arrow::Schema, rows : Array(CustomerRow), pool : Arrow::MemoryPool) : Arrow::RecordBatch
+  Arrow::RecordBatch.new(schema, [
+    Arrow::Int64Array.from_values(rows.map(&.customer_id), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Utf8ViewArray.from_values(rows.map(&.name), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Utf8ViewArray.from_nullable(rows.map(&.segment), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Utf8ViewArray.from_values(rows.map(&.country), pool: pool).as(Arrow::ColumnArray),
   ])
 end
 
-def build_events_batch(schema : Columnar::Schema, rows : Array(EventRow), pool : Columnar::MemoryPool) : Columnar::RecordBatch
-  Columnar::RecordBatch.new(schema, [
-    Columnar::Int64Array.from_values(rows.map(&.event_id), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Int64Array.from_values(rows.map(&.order_id), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Utf8ViewArray.from_values(rows.map(&.kind), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Float64Array.from_nullable(rows.map(&.latency_ms), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Int64Array.from_values(rows.map(&.ts), pool: pool, data_type: Columnar::DataType.timestamp(Columnar::TimeUnit::Millisecond)).as(Columnar::ColumnArray),
+def build_events_batch(schema : Arrow::Schema, rows : Array(EventRow), pool : Arrow::MemoryPool) : Arrow::RecordBatch
+  Arrow::RecordBatch.new(schema, [
+    Arrow::Int64Array.from_values(rows.map(&.event_id), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Int64Array.from_values(rows.map(&.order_id), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Utf8ViewArray.from_values(rows.map(&.kind), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Float64Array.from_nullable(rows.map(&.latency_ms), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Int64Array.from_values(rows.map(&.ts), pool: pool, data_type: Arrow::DataType.timestamp(Arrow::TimeUnit::Millisecond)).as(Arrow::ColumnArray),
   ])
 end
 
-def build_resources_batch(schema : Columnar::Schema, rows : Array(ResourceRow), pool : Columnar::MemoryPool) : Columnar::RecordBatch
-  Columnar::RecordBatch.new(schema, [
-    Columnar::Utf8ViewArray.from_values(rows.map(&.region), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Utf8ViewArray.from_values(rows.map(&.tier), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Float64Array.from_values(rows.map(&.tax_rate), pool: pool).as(Columnar::ColumnArray),
+def build_resources_batch(schema : Arrow::Schema, rows : Array(ResourceRow), pool : Arrow::MemoryPool) : Arrow::RecordBatch
+  Arrow::RecordBatch.new(schema, [
+    Arrow::Utf8ViewArray.from_values(rows.map(&.region), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Utf8ViewArray.from_values(rows.map(&.tier), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Float64Array.from_values(rows.map(&.tax_rate), pool: pool).as(Arrow::ColumnArray),
   ])
 end
 
@@ -206,41 +206,41 @@ end
 puts "=== querious-distributed 3-Worker Differential SQL Oracle & Fault Validation ==="
 
 # Dedicated MemoryPools per node so we verify ZERO memory leaks everywhere!
-w_pools = Array(Columnar::MemoryPool).new(3) { Columnar::MemoryPool.new }
-coord_pool = Columnar::MemoryPool.new
-oracle_pool = Columnar::MemoryPool.new
+w_pools = Array(Arrow::MemoryPool).new(3) { Arrow::MemoryPool.new }
+coord_pool = Arrow::MemoryPool.new
+oracle_pool = Arrow::MemoryPool.new
 
 ctx = Fiber::ExecutionContext::Parallel.new("dist-interop", maximum: 4)
 
-orders_schema = Columnar::Schema.new([
-  Columnar::Field.new("order_id", Columnar::DataType.int64, nullable: false),
-  Columnar::Field.new("customer_id", Columnar::DataType.int64, nullable: false),
-  Columnar::Field.new("region", Columnar::DataType.utf8_view, nullable: false),
-  Columnar::Field.new("status", Columnar::DataType.utf8_view, nullable: true),
-  Columnar::Field.new("amount", Columnar::DataType.float64, nullable: true),
-  Columnar::Field.new("qty", Columnar::DataType.int64, nullable: false),
-  Columnar::Field.new("ts", Columnar::DataType.timestamp(Columnar::TimeUnit::Millisecond), nullable: false),
+orders_schema = Arrow::Schema.new([
+  Arrow::Field.new("order_id", Arrow::DataType.int64, nullable: false),
+  Arrow::Field.new("customer_id", Arrow::DataType.int64, nullable: false),
+  Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("status", Arrow::DataType.utf8_view, nullable: true),
+  Arrow::Field.new("amount", Arrow::DataType.float64, nullable: true),
+  Arrow::Field.new("qty", Arrow::DataType.int64, nullable: false),
+  Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Millisecond), nullable: false),
 ])
 
-customers_schema = Columnar::Schema.new([
-  Columnar::Field.new("customer_id", Columnar::DataType.int64, nullable: false),
-  Columnar::Field.new("name", Columnar::DataType.utf8_view, nullable: false),
-  Columnar::Field.new("segment", Columnar::DataType.utf8_view, nullable: true),
-  Columnar::Field.new("country", Columnar::DataType.utf8_view, nullable: false),
+customers_schema = Arrow::Schema.new([
+  Arrow::Field.new("customer_id", Arrow::DataType.int64, nullable: false),
+  Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("segment", Arrow::DataType.utf8_view, nullable: true),
+  Arrow::Field.new("country", Arrow::DataType.utf8_view, nullable: false),
 ])
 
-events_schema = Columnar::Schema.new([
-  Columnar::Field.new("event_id", Columnar::DataType.int64, nullable: false),
-  Columnar::Field.new("order_id", Columnar::DataType.int64, nullable: false),
-  Columnar::Field.new("kind", Columnar::DataType.utf8_view, nullable: false),
-  Columnar::Field.new("latency_ms", Columnar::DataType.float64, nullable: true),
-  Columnar::Field.new("ts", Columnar::DataType.timestamp(Columnar::TimeUnit::Millisecond), nullable: false),
+events_schema = Arrow::Schema.new([
+  Arrow::Field.new("event_id", Arrow::DataType.int64, nullable: false),
+  Arrow::Field.new("order_id", Arrow::DataType.int64, nullable: false),
+  Arrow::Field.new("kind", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("latency_ms", Arrow::DataType.float64, nullable: true),
+  Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Millisecond), nullable: false),
 ])
 
-resources_schema = Columnar::Schema.new([
-  Columnar::Field.new("region", Columnar::DataType.utf8_view, nullable: false),
-  Columnar::Field.new("tier", Columnar::DataType.utf8_view, nullable: false),
-  Columnar::Field.new("tax_rate", Columnar::DataType.float64, nullable: false),
+resources_schema = Arrow::Schema.new([
+  Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("tier", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("tax_rate", Arrow::DataType.float64, nullable: false),
 ])
 
 # Deterministic rich dataset with NULLs, floats, ints, timestamps, cross-worker join keys

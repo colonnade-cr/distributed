@@ -33,9 +33,9 @@ module Querious
         end
       end
 
-      def partial_schema_for(agg : Plan::Aggregate) : Columnar::Schema
+      def partial_schema_for(agg : Plan::Aggregate) : Arrow::Schema
         in_schema = agg.input.schema
-        partial_fields = [] of Columnar::Field
+        partial_fields = [] of Arrow::Field
 
         agg.group_exprs.each_with_index do |_, idx|
           partial_fields << agg.schema[idx]
@@ -45,11 +45,11 @@ module Querious
           unwrapped = a.is_a?(AliasExpr) ? a.expr.as(AggregateExpr) : a.as(AggregateExpr)
           arg_dt = unwrapped.expr.try(&.data_type(in_schema))
           AccumulatorFactory.state_types(unwrapped.func, arg_dt).each_with_index do |st_dt, s_idx|
-            partial_fields << Columnar::Field.new("__state_#{a_idx}_#{s_idx}", st_dt, nullable: true)
+            partial_fields << Arrow::Field.new("__state_#{a_idx}_#{s_idx}", st_dt, nullable: true)
           end
         end
 
-        Columnar::Schema.new(partial_fields)
+        Arrow::Schema.new(partial_fields)
       end
 
       def build_partial(agg : Plan::Aggregate, child_exec : ExecutionPlan) : Physical::HashAggregateExec
@@ -128,9 +128,9 @@ module Querious
     class PlaceholderStageTable
       include TableProvider
 
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
-      def initialize(@schema : Columnar::Schema)
+      def initialize(@schema : Arrow::Schema)
       end
 
       def boundedness : Boundedness
@@ -152,9 +152,9 @@ module Querious
     class SchemaOnlyTable
       include TableProvider
 
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
-      def initialize(@schema : Columnar::Schema)
+      def initialize(@schema : Arrow::Schema)
       end
 
       def boundedness : Boundedness
@@ -181,7 +181,7 @@ module Querious
     class BoundExecutionTable
       include TableProvider
 
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter exec : ExecutionPlan
 
       def initialize(@exec : ExecutionPlan)
@@ -273,7 +273,7 @@ module Querious
       )
       end
 
-      def output_schema : Columnar::Schema
+      def output_schema : Arrow::Schema
         @optimized_plan.schema
       end
 

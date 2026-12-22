@@ -11,8 +11,8 @@ crystal: '>= 1.22.0'
 license: MIT
 
 dependencies:
-  querious-flight:
-    github: querious-cr/flight
+  arrow-flight:
+    github: arrow-cr/arrow-flight
     branch: main
   querious-substrait:
     github: querious-cr/substrait
