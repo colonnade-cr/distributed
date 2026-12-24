@@ -2,12 +2,14 @@
 
 Multi-stage distributed SQL query engine over Apache Arrow Flight, Substrait, and SWIM cluster gossip for Querious—playing the role of Apache DataFusion **Ballista** (`datafusion-ballista`) for scaling SQL execution across multiple worker nodes.
 
+Built on [`arrow-cr/arrow-flight`](https://github.com/arrow-cr/arrow-flight), [`querious-cr/substrait`](https://github.com/querious-cr/substrait), and [`querious-cr/cluster`](https://github.com/querious-cr/cluster).
+
 ## Features
 
-- **Worker nodes (`FlightWorkerNode`):** Wraps a `Querious::Session` behind an Arrow Flight gRPC service (`FlightWorkerService`) with stage execution, broadcast tables, shuffle buffers, TTL-based stage reaping, disk spilling, and optional TLS/auth.
-- **Distributed planning & execution (`DistributedPlanner`, `DistributedCoordinator`):** Splits logical plans into partial/shuffle/final stages (`PartialAggregateBuilder`, `DistributedPlan`), ships SQL or Substrait Protobuf plans across `WorkerEndpoint`s, and merges streams in parallel via `FlightExchangeExec`.
-- **Cluster-aware routing (`DistributedCoordinator.from_cluster`):** Automatically discovers healthy hot/cold/reduce workers from `querious-cluster` SWIM membership, supports health checks, retries, and partial-result tolerance.
-- **Query frontend & result caching (`QueryFrontend`, `QueryResultCache`, `TimeRangeSplitter`):** Splits large time-range queries into aligned `TimeWindow` subqueries and caches repeatable window results.
+- **Worker nodes (`FlightWorkerNode`, `FlightWorkerService`):** Wraps a `Querious::Session` behind an Apache Arrow Flight HTTP/2 gRPC service with multi-stage execution, broadcast tables, hash-partitioned shuffle buffers, TTL-based stage reaping, disk spilling, and optional TLS/authentication.
+- **Automatic multi-stage planning (`DistributedPlanner`, `DistributedPlan`, `PartialAggregateBuilder`):** Optimizes and decomposes SQL / `LogicalPlan` trees into partial/final aggregates, local/global Top-N, broadcast & hash-partitioned joins, streaming k-way merge-sort (`KWayMergeSortExec`), distributed windows, set operations, and distinct stages.
+- **Cluster-aware execution (`DistributedCoordinator`, `FlightExchangeExec`):** Ships SQL or Substrait Protobuf stages across static `WorkerEndpoint`s or live `querious-cluster` SWIM peers (`DistributedCoordinator.from_cluster`), shards cold storage splits (`assign_cold_splits`, `SplitFilterableTable`), and supports health checks, retries, and partial-result warnings.
+- **Query frontend & result caching (`QueryFrontend`, `QueryResultCache`, `TimeRangeSplitter`):** Splits large time-range queries into interval-aligned `TimeWindow` subqueries, executes sub-windows in parallel, and caches immutable historical buckets in a thread-safe byte-bounded LRU cache.
 
 ## Installation
 
@@ -20,23 +22,30 @@ dependencies:
     branch: main
 ```
 
-**Native prerequisites:** `libzstd-dev`, `pkg-config`, and `libssl-dev` (via `querious-flight` and `querious-cluster`).
+**Native prerequisites:** `libzstd-dev`, `pkg-config`, and `libssl-dev` (via `arrow-flight` and `querious-cluster`).
 
 ## Quick Example
 
 ```crystal
 require "querious-distributed"
 
-worker = Querious::Distributed::FlightWorkerNode.new("worker-1", Querious::Session.new, host: "127.0.0.1", port: 0)
+worker = Querious::Distributed::FlightWorkerNode.new(
+  "worker-1",
+  Querious::Session.new,
+  host: "127.0.0.1",
+  port: 0,
+)
 worker.start
 
 coordinator = Querious::Distributed::DistributedCoordinator.new([worker.endpoint])
-batches = coordinator.execute_distributed_sql("SELECT 1 + 2 AS total")
-puts "Received #{batches.sum(&.row_count)} distributed row(s)"
-
-batches.each(&.release)
-coordinator.close
-worker.stop
+begin
+  batches = coordinator.execute_distributed_sql("SELECT 1 + 2 AS total")
+  puts "Received #{batches.sum(&.row_count)} distributed row(s)"
+  batches.each(&.release)
+ensure
+  coordinator.close
+  worker.stop
+end
 ```
 
 ## Testing & Benchmarking
@@ -46,3 +55,7 @@ crystal spec
 crystal spec -Dexecution_context
 crystal run --release -Dexecution_context bench/benchmark.cr
 ```
+
+## License
+
+MIT

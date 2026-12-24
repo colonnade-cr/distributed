@@ -380,6 +380,22 @@ module Querious
     # Query frontend combining `TimeRangeSplitter`, thread-safe LRU
     # `QueryResultCache`, and parallel sub-window execution over
     # `DistributedCoordinator` with exact multi-window result merging.
+    #
+    # ```
+    # frontend = Querious::Distributed::QueryFrontend.new(
+    #   coordinator,
+    #   split_interval: 1.hour,
+    #   max_parallel_splits: 4,
+    # )
+    # result = frontend.execute_time_range(
+    #   "SELECT service, COUNT(*) AS cnt FROM logs GROUP BY service",
+    #   start_ns: start_ns,
+    #   end_ns: end_ns,
+    #   time_column: "ts",
+    # )
+    # result.release
+    # frontend.close
+    # ```
     class QueryFrontend
       DEFAULT_SPLIT_INTERVAL      = 1.hour
       DEFAULT_MAX_PARALLEL_SPLITS = 8

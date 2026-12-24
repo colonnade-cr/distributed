@@ -9,10 +9,26 @@ require "querious-engine"
 require "./planner"
 
 module Querious
-  # Multi-stage distributed query execution engine layered over Querious's
-  # Apache Arrow Flight HTTP/2 gRPC transport (`Arrow::Flight`),
-  # Substrait Protobuf plan serialization (`Querious::Substrait`), and
-  # cluster gossip topology (`Querious::Cluster`).
+  # Multi-stage distributed query execution engine layered over Apache Arrow
+  # Flight HTTP/2 gRPC transport (`arrow-flight`), Substrait Protobuf plan
+  # serialization (`Querious::Substrait`), and SWIM cluster gossip topology
+  # (`Querious::Cluster`).
+  #
+  # ```
+  # require "querious-distributed"
+  #
+  # worker = Querious::Distributed::FlightWorkerNode.new("worker-1", Querious::Session.new)
+  # worker.start
+  #
+  # coordinator = Querious::Distributed::DistributedCoordinator.new([worker.endpoint])
+  # begin
+  #   batches = coordinator.execute_distributed_sql("SELECT 1 + 2 AS total")
+  #   batches.each(&.release)
+  # ensure
+  #   coordinator.close
+  #   worker.stop
+  # end
+  # ```
   module Distributed
     # Strategy for assigning cold storage file splits across a `QueryWorker` fleet.
     enum SplitAssignmentStrategy
@@ -1358,6 +1374,13 @@ module Querious
     # Self-contained distributed worker node hosting a `FlightWorkerService`
     # over an Arrow Flight HTTP/2 gRPC `FlightServer`, with a background
     # shuffle-stage TTL reaper fiber and optional disk-backed shuffle spilling.
+    #
+    # ```
+    # worker = Querious::Distributed::FlightWorkerNode.new("worker-1", Querious::Session.new)
+    # worker.start
+    # puts "Listening on #{worker.endpoint}"
+    # worker.stop
+    # ```
     class FlightWorkerNode
       getter worker_id : String
       getter session : Session
@@ -2030,6 +2053,14 @@ module Querious
     # pooled `FlightClientPool`, automatic `DistributedPlanner`, sharded cold splits,
     # worker-to-worker hash shuffle (for aggregates, joins, and windows), streaming
     # k-way merge-sort, per-leg retry/timeout, and partial-failure warning metadata.
+    #
+    # ```
+    # coordinator = Querious::Distributed::DistributedCoordinator.new([worker.endpoint])
+    # result = coordinator.execute_distributed_query("SELECT COUNT(*) FROM events")
+    # puts "Rows: #{result.row_count}"
+    # result.release
+    # coordinator.close
+    # ```
     class DistributedCoordinator
       getter endpoints : Array(WorkerEndpoint)
       getter cold_endpoints : Array(WorkerEndpoint)

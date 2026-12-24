@@ -359,6 +359,12 @@ module Querious
     # - `ScanOnly`: pure scan/filter/projection queries only; NO query with
     #   `JOIN`, `Window`, `SetOp`, `ORDER BY`, or `LIMIT` is ever misclassified
     #   as `ScanOnly`.
+    #
+    # ```
+    # planner = Querious::Distributed::DistributedPlanner.new
+    # dist_plan = planner.plan_sql(session, "SELECT region, SUM(val) FROM metrics GROUP BY region")
+    # puts dist_plan.explain
+    # ```
     class DistributedPlanner
       DEFAULT_BROADCAST_THRESHOLD_BYTES = 10_i64 * 1024 * 1024
       DEFAULT_BROADCAST_THRESHOLD_ROWS  = 100_000_i64
