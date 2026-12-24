@@ -5,11 +5,22 @@ require "./distributed"
 module Querious
   module Distributed
     # A single half-open time sub-window `[start_ns, end_ns)` produced by `TimeRangeSplitter`.
+    #
+    # ```
+    # win = Querious::Distributed::TimeWindow.new(0_i64, 3_600_000_000_000_i64)
+    # win.immutable?(now_ns: 7_200_000_000_000_i64, safety_lag_ns: 300_000_000_000_i64) # => true
+    # ```
     struct TimeWindow
+      # Inclusive start timestamp of the window in Unix nanoseconds.
       getter start_ns : Int64
+
+      # Exclusive end timestamp of the window in Unix nanoseconds.
       getter end_ns : Int64
+
+      # Returns `true` when both boundaries fall cleanly on the split interval grid.
       getter? aligned : Bool
 
+      # Creates a half-open `[start_ns, end_ns)` time window.
       def initialize(@start_ns : Int64, @end_ns : Int64, @aligned : Bool = true)
       end
 
@@ -23,13 +34,27 @@ module Querious
     # Splits a long time-range query `[start_ns, end_ns)` into interval-aligned
     # sub-windows (e.g. 1 hour or 1 day) so interior historical buckets share
     # identical cache keys across overlapping queries and execute in parallel.
+    #
+    # ```
+    # windows = Querious::Distributed::TimeRangeSplitter.split(
+    #   start_ns: 0_i64,
+    #   end_ns: 7_200_000_000_000_i64,
+    #   split_interval: 1.hour,
+    # )
+    # windows.size # => 2
+    # ```
     module TimeRangeSplitter
       extend self
 
+      # Splits `[start_ns, end_ns)` into interval-aligned `TimeWindow`s using a `Time::Span` bucket size.
       def split(start_ns : Int64, end_ns : Int64, split_interval : Time::Span) : Array(TimeWindow)
         split(start_ns, end_ns, split_interval.total_nanoseconds.to_i64)
       end
 
+      # Splits `[start_ns, end_ns)` into interval-aligned `TimeWindow`s using a nanosecond bucket size.
+      #
+      # Raises `ArgumentError` if `split_interval_ns <= 0`. Returns an empty array
+      # when `end_ns <= start_ns`.
       def split(start_ns : Int64, end_ns : Int64, split_interval_ns : Int64) : Array(TimeWindow)
         raise ArgumentError.new("split_interval_ns must be > 0, got #{split_interval_ns}") if split_interval_ns <= 0_i64
         return [] of TimeWindow if end_ns <= start_ns
@@ -50,15 +75,35 @@ module Querious
     end
 
     # Deterministic composite cache key for `QueryResultCache`.
+    #
+    # Combines tenant scope, normalized query hash, half-open bucket bounds,
+    # time column name, and cold-tier inclusion into a pre-hashed value type.
+    #
+    # ```
+    # hash = Querious::Distributed::QueryFrontend.normalize_query_hash("SELECT COUNT(*) FROM logs")
+    # key = Querious::Distributed::QueryCacheKey.new("tenant-a", hash, 0_i64, 3_600_000_000_000_i64)
+    # ```
     struct QueryCacheKey
+      # Tenant identifier isolating cached query results across tenants.
       getter tenant_id : String
+
+      # Deterministic 64-bit hash of the whitespace-normalized SQL template.
       getter normalized_query_hash : UInt64
+
+      # Inclusive start timestamp of the cached sub-window in Unix nanoseconds.
       getter bucket_start_ns : Int64
+
+      # Exclusive end timestamp of the cached sub-window in Unix nanoseconds.
       getter bucket_end_ns : Int64
+
+      # Name of the timestamp column bounded by this sub-window.
       getter time_column : String
+
+      # Whether cold-storage workers were included when producing this cached entry.
       getter? include_cold : Bool
       @cached_hash : UInt64
 
+      # Creates a composite cache key and precomputes its 64-bit hash value.
       def initialize(
         @tenant_id : String,
         @normalized_query_hash : UInt64,
@@ -83,6 +128,7 @@ module Querious
         @cached_hash = h ^ (h >> 31)
       end
 
+      # Returns `true` when all key fields match `other`.
       def ==(other : QueryCacheKey) : Bool
         @cached_hash == other.cached_hash_value &&
           @normalized_query_hash == other.normalized_query_hash &&
@@ -105,8 +151,23 @@ module Querious
     # Thread-safe, byte-bounded LRU cache for immutable historical sub-window
     # query results with deterministic off-GC `RecordBatch#retain` / `#release`
     # ownership and hit/miss/eviction metrics.
+    #
+    # ```
+    # cache = Querious::Distributed::QueryResultCache.new(
+    #   max_bytes: 64_i64 * 1024 * 1024,
+    #   cache_safety_lag: 5.minutes,
+    # )
+    # begin
+    #   puts "Hit rate: #{cache.hit_rate}"
+    # ensure
+    #   cache.close
+    # end
+    # ```
     class QueryResultCache
-      DEFAULT_MAX_BYTES        = 256_i64 * 1024 * 1024
+      # Default maximum cache memory budget in bytes (256 MiB).
+      DEFAULT_MAX_BYTES = 256_i64 * 1024 * 1024
+
+      # Default age horizon before a time bucket is considered immutable and cacheable (5 minutes).
       DEFAULT_CACHE_SAFETY_LAG = 5.minutes
 
       private class CacheEntry
@@ -131,7 +192,10 @@ module Querious
         end
       end
 
+      # Maximum byte budget allowed for cached entries before LRU eviction triggers.
       getter max_bytes : Int64
+
+      # Minimum duration a sub-window's end timestamp must lag behind `now` before caching.
       getter cache_safety_lag : Time::Span
 
       @mutex = Sync::Mutex.new
@@ -144,6 +208,9 @@ module Querious
       @evictions = Atomic(Int64).new(0_i64)
       @skipped_mutable = Atomic(Int64).new(0_i64)
 
+      # Creates a byte-bounded LRU `QueryResultCache`.
+      #
+      # Raises `ArgumentError` if `max_bytes < 0`.
       def initialize(
         @max_bytes : Int64 = DEFAULT_MAX_BYTES,
         @cache_safety_lag : Time::Span = DEFAULT_CACHE_SAFETY_LAG,
@@ -151,30 +218,37 @@ module Querious
         raise ArgumentError.new("max_bytes must be >= 0") if @max_bytes < 0_i64
       end
 
+      # Returns the total number of cache hits recorded via `#get`.
       def hit_count : Int64
         @hits.get(:relaxed)
       end
 
+      # Returns the total number of cache misses recorded via `#get`.
       def miss_count : Int64
         @misses.get(:relaxed)
       end
 
+      # Returns the total number of LRU evictions performed to stay within `#max_bytes`.
       def eviction_count : Int64
         @evictions.get(:relaxed)
       end
 
+      # Returns the number of `#put` calls skipped because the sub-window was still mutable.
       def skipped_mutable_count : Int64
         @skipped_mutable.get(:relaxed)
       end
 
+      # Returns the number of entries currently stored in the cache.
       def entry_count : Int32
         @mutex.synchronize { @entries.size }
       end
 
+      # Returns the estimated total bytes currently held by cached entries.
       def current_bytes : Int64
         @mutex.synchronize { @current_bytes }
       end
 
+      # Returns the cache hit ratio in `0.0..1.0` (or `0.0` if no lookups have occurred).
       def hit_rate : Float64
         h = @hits.get(:relaxed)
         total = h + @misses.get(:relaxed)
@@ -306,6 +380,7 @@ module Querious
         evicted.each(&.release)
       end
 
+      # Closes the cache and releases all retained off-GC `Arrow::RecordBatch`es.
       def close : Nil
         clear
       end
@@ -346,16 +421,31 @@ module Querious
     end
 
     # Result returned by `QueryFrontend#execute_time_range`.
+    #
+    # Callers own the returned `#batches` and must invoke `#release` once done
+    # to deterministically free off-GC Arrow memory.
     class FrontendQueryResult
+      # Output Arrow schema of the merged query result.
       getter schema : Arrow::Schema
+
+      # Merged `Arrow::RecordBatch`es across all executed and cached sub-windows.
       getter batches : Array(Arrow::RecordBatch)
+
+      # Partial-failure warnings collected from workers during sub-window execution.
       getter warnings : Array(DistributedWarning)
+
+      # Ordered list of `TimeWindow` sub-windows evaluated for the query.
       getter windows : Array(TimeWindow)
+
+      # Number of sub-windows served directly from `QueryResultCache`.
       getter cache_hits : Int32
+
+      # Number of sub-windows executed on distributed workers due to cache misses.
       getter cache_misses : Int32
 
       @released = Atomic(Bool).new(false)
 
+      # Creates a `FrontendQueryResult` wrapping merged batches and cache telemetry.
       def initialize(
         @schema : Arrow::Schema,
         @batches : Array(Arrow::RecordBatch),
@@ -366,10 +456,12 @@ module Querious
       )
       end
 
+      # Returns the total number of rows across all `#batches`.
       def row_count : Int64
         @batches.sum(&.row_count).to_i64
       end
 
+      # Deterministically releases all `#batches` (idempotent and thread-safe).
       def release : Nil
         return if @released.swap(true)
         @batches.each(&.release)
@@ -397,16 +489,31 @@ module Querious
     # frontend.close
     # ```
     class QueryFrontend
-      DEFAULT_SPLIT_INTERVAL      = 1.hour
+      # Default time bucket width used when splitting time-range queries (1 hour).
+      DEFAULT_SPLIT_INTERVAL = 1.hour
+
+      # Default maximum number of sub-window queries executed concurrently.
       DEFAULT_MAX_PARALLEL_SPLITS = 8
 
+      # Underlying distributed coordinator used to execute cache-miss sub-windows.
       getter coordinator : DistributedCoordinator
+
+      # LRU cache storing immutable sub-window results.
       getter cache : QueryResultCache
+
+      # Default bucket duration used by `#execute_time_range` when not overridden.
       getter split_interval : Time::Span
+
+      # Maximum concurrency limit for parallel sub-window execution fibers.
       getter max_parallel_splits : Int32
 
       @owns_cache : Bool
 
+      # Creates a `QueryFrontend` over `coordinator`.
+      #
+      # When `cache` is omitted, creates and owns a dedicated `QueryResultCache`
+      # configured with `max_cache_bytes` and `cache_safety_lag`.
+      # Raises `ArgumentError` if `max_parallel_splits < 1`.
       def initialize(
         @coordinator : DistributedCoordinator,
         cache : QueryResultCache? = nil,
@@ -425,6 +532,7 @@ module Querious
         end
       end
 
+      # Closes and releases the internal `QueryResultCache` if owned by this frontend.
       def close : Nil
         @cache.close if @owns_cache
       end

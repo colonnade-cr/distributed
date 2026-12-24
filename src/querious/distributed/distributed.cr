@@ -37,12 +37,25 @@ module Querious
     end
 
     # Network address and identity of a remote distributed worker node.
+    #
+    # ```
+    # ep = Querious::Distributed::WorkerEndpoint.new("worker-1", "127.0.0.1", 8815)
+    # ep.uri # => "grpc://127.0.0.1:8815"
+    # ```
     struct WorkerEndpoint
+      # Unique logical identifier for the worker node.
       getter worker_id : String
+
+      # Hostname or IP address where the worker's Arrow Flight server listens.
       getter host : String
+
+      # TCP port where the worker's Arrow Flight server listens.
       getter port : Int32
+
+      # Cluster role advertised by the worker (`Ingester`, `QueryWorker`, or `All`).
       getter role : Cluster::NodeRole
 
+      # Creates a `WorkerEndpoint` from explicit worker identity, host, port, and role.
       def initialize(
         @worker_id : String,
         @host : String,
@@ -51,6 +64,9 @@ module Querious
       )
       end
 
+      # Builds a `WorkerEndpoint` by parsing `peer.query_addr` from SWIM cluster membership.
+      #
+      # Raises `Error` if `peer.query_addr` does not contain a valid `host:port`.
       def self.from_peer(peer : Cluster::PeerInfo) : WorkerEndpoint
         cleaned = peer.query_addr.sub(/\Agrpc(?:\+tls)?:\/\//, "")
         colon = cleaned.rindex(':') || raise Error.new("Invalid peer query_addr #{peer.query_addr.inspect}")
@@ -59,6 +75,7 @@ module Querious
         new(peer.node_id, host, port, peer.role)
       end
 
+      # Returns the `grpc://host:port` URI string for this endpoint.
       def uri : String
         "grpc://#{@host}:#{@port}"
       end
@@ -76,6 +93,14 @@ module Querious
     #   `Cluster::ConsistentHashRing` for cache-affine placement across queries.
     # - `SplitAssignmentStrategy::RoundRobin`: sorts workers and files
     #   lexicographically and deals files round-robin for strict count balance.
+    #
+    # ```
+    # splits = Querious::Distributed.assign_cold_splits(
+    #   ["s3://bucket/part-0.parquet", "s3://bucket/part-1.parquet"],
+    #   [worker1.endpoint, worker2.endpoint],
+    #   strategy: Querious::Distributed::SplitAssignmentStrategy::RoundRobin,
+    # )
+    # ```
     def self.assign_cold_splits(
       cold_files : Array(String),
       workers : Array(WorkerEndpoint),
@@ -114,15 +139,24 @@ module Querious
 
     # Fiber-local context exposing the `assigned_files` split currently being
     # scanned by a `FlightWorkerService` RPC.
+    #
+    # ```
+    # Querious::Distributed::AssignedFilesContext.with_files(["part-0.parquet"]) do
+    #   Querious::Distributed::AssignedFilesContext.current # => ["part-0.parquet"]
+    # end
+    # ```
     module AssignedFilesContext
       @@mutex = Sync::RWLock.new
       @@by_fiber = {} of UInt64 => Array(String)
 
+      # Returns the list of assigned cold file paths for the current fiber, or `nil` if unrestricted.
       def self.current : Array(String)?
         fid = Fiber.current.object_id
         @@mutex.read { @@by_fiber[fid]? }
       end
 
+      # Executes the block with `files` bound as the current fiber's assigned cold-file split,
+      # restoring any previous binding on exit.
       def self.with_files(files : Array(String)?, &)
         return yield if files.nil?
         fid = Fiber.current.object_id
@@ -144,6 +178,8 @@ module Querious
         end
       end
 
+      # Executes the block with `files` (converted to an `Array(String)`) bound as
+      # the current fiber's assigned cold-file split.
       def self.with_files(files : Set(String)?, &)
         with_files(files.try(&.to_a)) { yield }
       end
@@ -154,6 +190,8 @@ module Querious
     module SplitFilterableTable
       include TableProvider
 
+      # Returns an `ExecutionPlan` scanning only the specified `files` with
+      # optional column `projection`, pushed `filters`, and row `fetch` limit.
       abstract def scan_files(
         files : Array(String),
         projection : Array(Int32)?,
@@ -203,15 +241,26 @@ module Querious
     # to their `RecordBatch`es. Automatically restricts scans to `assigned_files`
     # when invoked via `scan_files` or inside `AssignedFilesContext.with_files`,
     # and records which files were scanned for observability/verification.
+    #
+    # ```
+    # table = Querious::Distributed::ShardedColdTable.new(schema, {
+    #   "cold/part-0.parquet" => [batch0],
+    #   "cold/part-1.parquet" => [batch1],
+    # })
+    # session.register_table("archive", table)
+    # ```
     class ShardedColdTable
       include SplitFilterableTable
 
       getter schema : Arrow::Schema
+
+      # Mapping from logical cold file path to the `Arrow::RecordBatch`es stored for that file.
       getter file_batches : Hash(String, Array(Arrow::RecordBatch))
 
       @scan_mutex = Sync::Mutex.new
       @scanned_files = [] of String
 
+      # Creates a `ShardedColdTable` backed by `file_batches` matching `schema`.
       def initialize(
         @schema : Arrow::Schema,
         @file_batches : Hash(String, Array(Arrow::RecordBatch)),
@@ -222,18 +271,23 @@ module Querious
         Boundedness::Bounded
       end
 
+      # Returns all registered logical cold file paths in this table.
       def file_paths : Array(String)
         @file_batches.keys
       end
 
+      # Returns a snapshot of all file paths scanned since creation or the last `#reset_scanned_files`.
       def scanned_files : Array(String)
         @scan_mutex.synchronize { @scanned_files.dup }
       end
 
+      # Clears the recorded `#scanned_files` audit log.
       def reset_scanned_files : Nil
         @scan_mutex.synchronize { @scanned_files.clear }
       end
 
+      # Scans either the fiber-local `AssignedFilesContext.current` split when set,
+      # or all registered `#file_paths` otherwise.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -245,6 +299,7 @@ module Querious
         scan_files(@file_batches.keys, projection, filters, fetch)
       end
 
+      # Scans only the batches belonging to `files` and records the matched paths in `#scanned_files`.
       def scan_files(
         files : Array(String),
         projection : Array(Int32)?,
@@ -263,6 +318,7 @@ module Querious
         Physical::MemorySourceExec.new(@schema, selected, projection, fetch)
       end
 
+      # Releases all off-GC `Arrow::RecordBatch`es owned by this table.
       def release : Nil
         @file_batches.each_value { |bs| bs.each(&.release) }
         @file_batches.clear
@@ -281,14 +337,23 @@ module Querious
     # Upstream shuffle partition reference passed to Stage-2 reduce workers
     # during Worker-to-Worker Hash Shuffle execution.
     struct UpstreamShuffleSource
+      # Worker identifier of the upstream Stage-1 producer.
       getter worker_id : String
+
+      # Hostname or IP address of the upstream Stage-1 producer.
       getter host : String
+
+      # TCP port of the upstream Stage-1 producer's Flight server.
       getter port : Int32
+
+      # Arrow Flight ticket string identifying the shuffle partition (e.g. `"shuffle:stage-1:0"`).
       getter ticket : String
 
+      # Creates an `UpstreamShuffleSource` pointing at a Stage-1 worker shuffle partition.
       def initialize(@worker_id : String, @host : String, @port : Int32, @ticket : String)
       end
 
+      # Serializes this shuffle source reference to Protobuf wire bytes.
       def to_proto : Bytes
         w = Substrait::ProtoWriter.new
         w.write_string_field(1, @worker_id)
@@ -298,6 +363,7 @@ module Querious
         w.to_slice
       end
 
+      # Deserializes an `UpstreamShuffleSource` from Protobuf wire bytes.
       def self.from_proto(bytes : Bytes) : UpstreamShuffleSource
         wid = ""
         host = ""
@@ -320,10 +386,16 @@ module Querious
     # Structured warning returned in `DistributedQueryResult#warnings` when a
     # partial worker failure or retryable leg timeout occurs under `allow_partial_results`.
     struct DistributedWarning
+      # Machine-readable warning code (e.g. `"worker_unavailable"`, `"reducer_unavailable"`).
       getter code : String
+
+      # Human-readable diagnostic description of the warning.
       getter message : String
+
+      # Identifier of the worker node that triggered the warning, if applicable.
       getter worker_id : String?
 
+      # Creates a `DistributedWarning` with diagnostic `code`, `message`, and optional `worker_id`.
       def initialize(@code : String, @message : String, @worker_id : String? = nil)
       end
     end
@@ -331,14 +403,31 @@ module Querious
     # Result of `DistributedCoordinator#execute_distributed_query` carrying the
     # output `Schema`, owned `RecordBatch`es, any partial-failure `warnings`, and
     # the `DistributedPlan` that was executed.
+    #
+    # ```
+    # result = coordinator.execute_distributed_query("SELECT COUNT(*) FROM events")
+    # begin
+    #   puts "Returned #{result.row_count} rows (partial=#{result.partial?})"
+    # ensure
+    #   result.release
+    # end
+    # ```
     class DistributedQueryResult
+      # Output `Arrow::Schema` of the query result.
       getter schema : Arrow::Schema
+
+      # Owned output `Arrow::RecordBatch`es; caller must invoke `#release`.
       getter batches : Array(Arrow::RecordBatch)
+
+      # Non-fatal warnings collected when `allow_partial_results` is enabled.
       getter warnings : Array(DistributedWarning)
+
+      # Multi-stage `DistributedPlan` executed to produce this result.
       getter plan : DistributedPlan
 
       @released = Atomic(Bool).new(false)
 
+      # Creates a `DistributedQueryResult` owning `batches`.
       def initialize(
         @schema : Arrow::Schema,
         @batches : Array(Arrow::RecordBatch),
@@ -347,14 +436,17 @@ module Querious
       )
       end
 
+      # Returns `true` if one or more worker legs failed and produced `#warnings`.
       def partial? : Bool
         !@warnings.empty?
       end
 
+      # Returns the total number of rows across all `#batches`.
       def row_count : Int64
         @batches.sum(&.row_count).to_i64
       end
 
+      # Deterministically releases all `#batches` (idempotent and thread-safe).
       def release : Nil
         return if @released.swap(true)
         @batches.each(&.release)
@@ -364,20 +456,46 @@ module Querious
 
     # Protobuf-encoded payload for `DoAction("execute_stage")`.
     struct StageRequest
+      # Unique stage identifier used to address buffered shuffle partitions.
       getter stage_id : String
+
+      # Optional SQL query text to execute when `#substrait_bytes` is not set.
       getter sql : String?
+
+      # Optional Substrait Protobuf logical plan payload to execute.
       getter substrait_bytes : Bytes?
+
+      # Number of output shuffle partitions to buffer on the worker (`>= 1`).
       getter num_partitions : Int32
+
+      # Column indices used to hash-repartition stage outputs across `#num_partitions`.
       getter hash_key_columns : Array(Int32)
+
+      # Execution mode controlling how the worker evaluates the stage plan.
       getter stage_mode : StageMode
+
+      # Upstream Stage-1 shuffle sources pulled by Stage-2 reducers (`FinalAggregate`, left side of `PartitionedJoin`, `PartitionedWindow`).
       getter upstream_sources : Array(UpstreamShuffleSource)
+
+      # Arrow IPC schema bytes for `#upstream_sources` (partial aggregate, left join input, or window input).
       getter partial_schema_bytes : Bytes?
+
+      # Disjoint cold-storage file paths assigned to this worker for scanning.
       getter assigned_files : Array(String)
+
+      # Whether `#assigned_files` was explicitly bound (even if empty, restricting cold scans to zero files).
       getter? has_assigned_files : Bool
+
+      # Right-side upstream Stage-1 shuffle sources for `StageMode::PartitionedJoin`.
       getter right_upstream_sources : Array(UpstreamShuffleSource)
+
+      # Arrow IPC schema bytes for `#right_upstream_sources` in `StageMode::PartitionedJoin`.
       getter right_schema_bytes : Bytes?
+
+      # Optional time-interval join bound used for `SymmetricHashJoinExec` in `StageMode::PartitionedJoin`.
       getter join_interval : IntervalBound?
 
+      # Creates a `StageRequest` for `DoAction("execute_stage")`.
       def initialize(
         @stage_id : String,
         @sql : String? = nil,
@@ -396,10 +514,12 @@ module Querious
         @has_assigned_files = has_assigned_files.nil? ? !@assigned_files.empty? : has_assigned_files
       end
 
+      # Returns `#assigned_files` when `#has_assigned_files?` is `true`, or `nil` if scans are unrestricted.
       def effective_assigned_files : Array(String)?
         @has_assigned_files ? @assigned_files : nil
       end
 
+      # Returns a copy of this `StageRequest` explicitly bound to `files`.
       def with_assigned_files(files : Array(String)) : StageRequest
         StageRequest.new(
           stage_id: @stage_id,
@@ -418,6 +538,7 @@ module Querious
         )
       end
 
+      # Serializes this `StageRequest` to Protobuf wire bytes.
       def to_proto : Bytes
         w = Substrait::ProtoWriter.new
         w.write_string_field(1, @stage_id)
@@ -459,6 +580,7 @@ module Querious
         w.to_slice
       end
 
+      # Deserializes a `StageRequest` from Protobuf wire bytes.
       def self.from_proto(bytes : Bytes) : StageRequest
         stage_id = ""
         sql : String? = nil
@@ -641,15 +763,31 @@ module Querious
     class FlightWorkerService
       include Arrow::Flight::FlightService
 
+      # Default time-to-live for buffered shuffle stages before automatic eviction (5 minutes).
       DEFAULT_STAGE_TTL = 5.minutes
-      BROADCAST_PREFIX  = "__broadcast_"
 
+      # Reserved table name prefix used for temporary broadcast-join tables registered via `DoPut`.
+      BROADCAST_PREFIX = "__broadcast_"
+
+      # Local `Querious::Session` backing SQL/Substrait execution and table registration.
       getter session : Session
+
+      # Logical identifier of this worker node.
       getter worker_id : String
+
+      # Advertised Arrow Flight location URI returned in `FlightInfo` endpoints.
       property location_uri : String
+
+      # Expiration duration after last access before a buffered shuffle stage is reaped.
       getter stage_ttl : Time::Span
+
+      # Connection pool used by Stage-2 reducer stages to pull upstream shuffle partitions.
       getter client_pool : Arrow::Flight::FlightClientPool
+
+      # Optional `DiskManager` used to spill oversized shuffle buffers to disk.
       getter disk_manager : DiskManager?
+
+      # Optional byte threshold above which in-memory shuffle buffers spill to `#disk_manager`.
       getter shuffle_memory_budget : Int64?
 
       @shuffle_mutex = Sync::Mutex.new
@@ -660,6 +798,7 @@ module Querious
       @shuffle_spilled_bytes = Atomic(Int64).new(0_i64)
       @shuffle_spill_files_count = Atomic(Int64).new(0_i64)
 
+      # Creates a `FlightWorkerService` serving `session` under `worker_id`.
       def initialize(
         @session : Session,
         @worker_id : String = "worker-0",
@@ -679,10 +818,12 @@ module Querious
         end
       end
 
+      # Returns the cumulative number of shuffle bytes spilled to disk by this worker.
       def shuffle_spilled_bytes : Int64
         @shuffle_spilled_bytes.get
       end
 
+      # Returns the cumulative number of shuffle spill files written to disk by this worker.
       def shuffle_spill_files_count : Int64
         @shuffle_spill_files_count.get
       end
@@ -1382,17 +1523,29 @@ module Querious
     # worker.stop
     # ```
     class FlightWorkerNode
+      # Logical identifier of this worker node.
       getter worker_id : String
+
+      # Local `Querious::Session` serving tables and queries on this worker.
       getter session : Session
+
+      # Underlying `FlightWorkerService` handling Arrow Flight RPCs.
       getter service : FlightWorkerService
+
+      # Embedded Arrow Flight HTTP/2 gRPC server instance.
       getter server : Arrow::Flight::FlightServer
+
+      # Cluster role advertised by this worker (`Ingester`, `QueryWorker`, or `All`).
       getter role : Cluster::NodeRole
+
+      # Polling interval for the background shuffle-stage TTL reaper fiber.
       getter reap_interval : Time::Span
 
       @reaper_running = Atomic(Bool).new(false)
       @reaper_stop = Channel(Nil).new(1)
       @reaper_done = Channel(Nil).new(1)
 
+      # Creates a `FlightWorkerNode` bound to `host:port` (pass `port: 0` for an ephemeral port).
       def initialize(
         @worker_id : String,
         @session : Session = Session.new,
@@ -1430,25 +1583,30 @@ module Querious
         @service.location_uri = @server.uri
       end
 
+      # Starts the Arrow Flight server and background shuffle-stage TTL reaper fiber.
       def start : Nil
         @server.start
         start_reaper
       end
 
+      # Stops the TTL reaper, shuts down the Flight server, and releases all buffered worker resources.
       def stop : Nil
         stop_reaper
         @server.stop
         @service.release_all
       end
 
+      # Returns the bound hostname or IP address of the Flight server.
       def host : String
         @server.host
       end
 
+      # Returns the bound TCP port of the Flight server.
       def port : Int32
         @server.port
       end
 
+      # Returns a `WorkerEndpoint` addressing this running worker node.
       def endpoint : WorkerEndpoint
         WorkerEndpoint.new(@worker_id, @server.host, @server.port, @role)
       end
@@ -1492,18 +1650,42 @@ module Querious
     # parallel fibers (using pooled `FlightClientPool` when provided) and streams
     # merged `RecordBatch`es into downstream local operators (`HashAggregateExec`,
     # `SortExec`, `LimitExec`, etc.).
+    #
+    # ```
+    # exchange = Querious::Distributed::FlightExchangeExec.for_ticket(
+    #   schema,
+    #   [worker1.endpoint, worker2.endpoint],
+    #   Arrow::Flight::Ticket.new("sql:SELECT * FROM events"),
+    # )
+    # batches = exchange.execute(0, ctx).collect_batches
+    # batches.each(&.release)
+    # ```
     class FlightExchangeExec < ExecutionPlan
+      # Output `Arrow::Schema` emitted by this exchange (after applying `#projection`).
       getter schema : Arrow::Schema
+
+      # Remote `{WorkerEndpoint, Arrow::Flight::Ticket}` sources fetched concurrently.
       getter sources : Array({WorkerEndpoint, Arrow::Flight::Ticket})
+
+      # Optional column projection indices applied to incoming batches.
       getter projection : Array(Int32)?
+
+      # Optional shared `Arrow::Flight::FlightClientPool` for persistent HTTP/2 connections.
       getter client_pool : Arrow::Flight::FlightClientPool?
+
+      # Optional gRPC metadata headers forwarded on each `DoGet` request.
       getter headers : Hash(String, String)?
+
+      # Maximum number of retries per worker leg before failing (or warning).
       getter max_retries : Int32
+
+      # Returns `true` when failing worker legs emit `DistributedWarning`s instead of aborting.
       getter? allow_partial_results : Bool
 
       @warnings : Array(DistributedWarning)?
       @warnings_mutex : Sync::Mutex?
 
+      # Creates a `FlightExchangeExec` pulling from explicit `{endpoint, ticket}` pairs.
       def initialize(
         full_schema : Arrow::Schema,
         @sources : Array({WorkerEndpoint, Arrow::Flight::Ticket}),
@@ -1522,6 +1704,7 @@ module Querious
                   end
       end
 
+      # Creates a `FlightExchangeExec` fanning out the same `ticket` to every endpoint in `endpoints`.
       def self.for_ticket(
         schema : Arrow::Schema,
         endpoints : Array(WorkerEndpoint),
@@ -1548,18 +1731,25 @@ module Querious
         )
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns single-partition `Partitioning::Unknown.new(1)`.
       def output_partitioning : Partitioning
         Partitioning::Unknown.new(1)
       end
 
+      # Returns an empty array because `FlightExchangeExec` is a leaf physical operator.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Spawns concurrent fibers to fetch all `#sources` over Arrow Flight and returns
+      # a merged `RecordBatchStream` for partition `0`.
+      #
+      # Raises `ArgumentError` if `partition != 0`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         raise ArgumentError.new("FlightExchangeExec only has 1 partition, got #{partition}") unless partition == 0
         return Physical::EmptyExec.new(@schema).execute(0, context) if @sources.empty?
@@ -1652,6 +1842,7 @@ module Querious
         end
       end
 
+      # Writes a human-readable EXPLAIN summary of this exchange to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         workers = @sources.map { |ep, _| ep.worker_id }.uniq.join(", ")
         parts = ["FlightExchangeExec: sources=#{@sources.size} workers=[#{workers}]"]
@@ -1669,11 +1860,19 @@ module Querious
     # scratch, emitting dense batches of `output_batch_size` rows and releasing
     # all off-GC buffers deterministically.
     class KWayMergeSortExec < ExecutionPlan
+      # Pre-sorted child execution plans merged by this operator.
       getter inputs : Array(ExecutionPlan)
+
+      # Sort expressions defining the global merge ordering.
       getter exprs : Array(Physical::PhysicalSortExpr)
+
+      # Output `Arrow::Schema` shared by all `#inputs`.
       getter schema : Arrow::Schema
+
+      # Target maximum row count per emitted merged `Arrow::RecordBatch`.
       getter output_batch_size : Int32
 
+      # Creates a `KWayMergeSortExec` merging pre-sorted `inputs` according to `exprs`.
       def initialize(
         @inputs : Array(ExecutionPlan),
         @exprs : Array(Physical::PhysicalSortExpr),
@@ -1682,26 +1881,34 @@ module Querious
       )
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns single-partition `Partitioning::Unknown.new(1)`.
       def output_partitioning : Partitioning
         Partitioning::Unknown.new(1)
       end
 
+      # Returns `#exprs` advertising the guaranteed global sort order of emitted batches.
       def output_ordering : Array(Physical::PhysicalSortExpr)?
         @exprs
       end
 
+      # Returns `#inputs`.
       def children : Array(ExecutionPlan)
         @inputs
       end
 
+      # Returns a new `KWayMergeSortExec` with `children` substituted as `#inputs`.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         KWayMergeSortExec.new(children, @exprs, @schema, @output_batch_size)
       end
 
+      # Opens partition `0` on every child input and returns a streaming k-way merge `RecordBatchStream`.
+      #
+      # Raises `ArgumentError` if `partition != 0`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         raise ArgumentError.new("KWayMergeSortExec only has 1 partition, got #{partition}") unless partition == 0
         return Physical::EmptyExec.new(@schema).execute(0, context) if @inputs.empty?
@@ -1709,6 +1916,7 @@ module Querious
         KWayMergeStream.new(streams, @exprs, @schema, @output_batch_size, context.memory_pool, context.cancellation)
       end
 
+      # Writes a human-readable EXPLAIN tree for this merge-sort and its `#inputs` to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "KWayMergeSortExec: inputs=#{@inputs.size} exprs=[#{@exprs.map(&.to_s).join(", ")}]")
         @inputs.each { |c| c.describe(io, indent + 1) }
@@ -2013,10 +2221,17 @@ module Querious
       include TableProvider
 
       getter schema : Arrow::Schema
+
+      # Remote `{WorkerEndpoint, Arrow::Flight::Ticket}` sources exposed by this table.
       getter sources : Array({WorkerEndpoint, Arrow::Flight::Ticket})
+
+      # Optional shared `Arrow::Flight::FlightClientPool` used when scanning `#sources`.
       getter client_pool : Arrow::Flight::FlightClientPool?
+
+      # Optional gRPC headers forwarded to remote Flight workers on scan.
       getter headers : Hash(String, String)?
 
+      # Creates a `FlightExchangeTable` over remote Arrow Flight `sources`.
       def initialize(
         @schema : Arrow::Schema,
         @sources : Array({WorkerEndpoint, Arrow::Flight::Ticket}),
@@ -2029,6 +2244,7 @@ module Querious
         Boundedness::Bounded
       end
 
+      # Builds a `FlightExchangeExec` (optionally wrapped in `LimitExec`) for the requested scan.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -2062,24 +2278,50 @@ module Querious
     # coordinator.close
     # ```
     class DistributedCoordinator
+      # Statically registered hot scan worker endpoints.
       getter endpoints : Array(WorkerEndpoint)
+
+      # Statically registered cold-storage scan worker endpoints.
       getter cold_endpoints : Array(WorkerEndpoint)
+
+      # Statically registered Stage-2 reduce worker endpoints for hash-shuffled stages.
       getter reduce_endpoints : Array(WorkerEndpoint)
+
+      # Fiber execution context used to spawn parallel worker RPCs and coordinator pipelines.
       getter execution_context : Fiber::ExecutionContext
+
+      # Optional live SWIM `Cluster::ClusterMembership` for dynamic role-based peer discovery.
       getter membership : Cluster::ClusterMembership?
+
+      # Pooled Arrow Flight client connection manager shared across worker RPCs.
       getter client_pool : Arrow::Flight::FlightClientPool
+
+      # Per-leg RPC read/write and coordinator execution timeout.
       getter leg_timeout : Time::Span
+
+      # Maximum number of retries per worker RPC leg on transient failures.
       getter max_retries : Int32
+
+      # Default setting controlling whether partial worker failures yield warnings instead of raising.
       getter? allow_partial_results : Bool
+
+      # Multi-stage `DistributedPlanner` used to decompose SQL and logical plans.
       getter planner : DistributedPlanner
+
+      # Optional default tenant ID sent in the `x-tenant-id` header.
       getter tenant_id : String?
+
+      # Optional bearer authentication token sent in the `authorization` header.
       getter auth_token : String?
+
+      # Default custom gRPC metadata headers merged into every outbound worker RPC.
       getter headers : Hash(String, String)
 
       @stage_counter = Atomic(Int64).new(0_i64)
       @owns_pool : Bool
       @local_endpoint : WorkerEndpoint?
 
+      # Creates a `DistributedCoordinator` targeting static `endpoints` and/or a live `membership`.
       def initialize(
         @endpoints : Array(WorkerEndpoint) = [] of WorkerEndpoint,
         @execution_context : Fiber::ExecutionContext = Fiber::ExecutionContext.default,
@@ -2114,6 +2356,14 @@ module Querious
       # Creates a cluster-aware `DistributedCoordinator` backed by a live gossip
       # `Cluster::ClusterMembership`, routing hot scans to `NodeRole::Ingester`
       # peers and cold/reduce workloads to `NodeRole::QueryWorker` peers.
+      #
+      # ```
+      # coordinator = Querious::Distributed::DistributedCoordinator.from_cluster(
+      #   membership,
+      #   tenant_id: "acme",
+      #   allow_partial_results: true,
+      # )
+      # ```
       def self.from_cluster(
         membership : Cluster::ClusterMembership,
         execution_context : Fiber::ExecutionContext = Fiber::ExecutionContext.default,
@@ -2143,22 +2393,27 @@ module Querious
         )
       end
 
+      # Closes the underlying `Arrow::Flight::FlightClientPool` if owned by this coordinator.
       def close : Nil
         @client_pool.close if @owns_pool
       end
 
+      # Appends a single hot scan worker `endpoint` to `#endpoints`.
       def register_worker(endpoint : WorkerEndpoint) : Nil
         @endpoints << endpoint
       end
 
+      # Appends multiple hot scan worker `endpoints` to `#endpoints`.
       def register_workers(endpoints : Enumerable(WorkerEndpoint)) : Nil
         endpoints.each { |ep| @endpoints << ep }
       end
 
+      # Appends a cold-storage scan worker `endpoint` to `#cold_endpoints`.
       def register_cold_worker(endpoint : WorkerEndpoint) : Nil
         @cold_endpoints << endpoint
       end
 
+      # Appends a Stage-2 reduce worker `endpoint` to `#reduce_endpoints`.
       def register_reduce_worker(endpoint : WorkerEndpoint) : Nil
         @reduce_endpoints << endpoint
       end
@@ -2448,6 +2703,12 @@ module Querious
       # Serializes `plan` to official Substrait Protobuf bytes via
       # `Querious::Substrait.to_bytes`, sends it to every worker over Arrow
       # Flight, and pulls results in parallel via `FlightExchangeExec`.
+      #
+      # ```
+      # plan = session.sql("SELECT host, val FROM metrics WHERE val > 0.9").build
+      # batches = coordinator.execute_substrait_on_workers(plan)
+      # batches.each(&.release)
+      # ```
       def execute_substrait_on_workers(
         plan : LogicalPlan,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -2467,6 +2728,8 @@ module Querious
         collect_exchange(exchange, pool)
       end
 
+      # Builds `builder` into a `LogicalPlan` and executes it on all hot workers
+      # via Substrait over Arrow Flight.
       def execute_substrait_on_workers(
         builder : LogicalPlanBuilder,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -2477,6 +2740,15 @@ module Querious
       # Executes a hash-repartitioned shuffle stage (from SQL or Substrait) on
       # all workers, pulls each shuffle partition `0...num_partitions` in
       # parallel via `FlightExchangeExec`, and cleans up worker shuffle buffers.
+      #
+      # ```
+      # partitions = coordinator.execute_shuffle_stage(
+      #   num_partitions: 4,
+      #   sql: "SELECT region, val FROM metrics",
+      #   hash_key_columns: [0],
+      # )
+      # partitions.each { |part| part.each(&.release) }
+      # ```
       def execute_shuffle_stage(
         num_partitions : Int32,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,

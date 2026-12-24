@@ -22,9 +22,18 @@ module Querious
     # using `querious-engine`'s vectorized mergeable accumulators (`COUNT`, `SUM`,
     # `MIN`, `MAX`, `AVG`, `STDDEV_*`, `VARIANCE_*`, `APPROX_COUNT_DISTINCT` HLL,
     # `APPROX_PERCENTILE` TDigest, `COUNT(DISTINCT)`, `STRING_AGG`, `ARRAY_AGG`).
+    #
+    # ```
+    # if Querious::Distributed::PartialAggregateBuilder.supports_partial_merge?(agg_node)
+    #   partial_schema = Querious::Distributed::PartialAggregateBuilder.partial_schema_for(agg_node)
+    #   partial_exec = Querious::Distributed::PartialAggregateBuilder.build_partial(agg_node, child_exec)
+    # end
+    # ```
     module PartialAggregateBuilder
       extend self
 
+      # Returns `true` when `agg` is a bounded, non-windowed final aggregate whose
+      # expressions all support two-phase `Partial -> Final` accumulator merging.
       def supports_partial_merge?(agg : Plan::Aggregate) : Bool
         return false unless agg.window.nil? && agg.emit_mode.final? && agg.boundedness.bounded?
         agg.aggr_exprs.all? do |expr|
@@ -33,6 +42,8 @@ module Querious
         end
       end
 
+      # Builds the intermediate Arrow schema emitted by Stage-1 `Partial`
+      # aggregation (group key columns followed by serialized accumulator state columns).
       def partial_schema_for(agg : Plan::Aggregate) : Arrow::Schema
         in_schema = agg.input.schema
         partial_fields = [] of Arrow::Field
@@ -52,6 +63,8 @@ module Querious
         Arrow::Schema.new(partial_fields)
       end
 
+      # Constructs the Stage-1 `AggregateMode::Partial` physical hash aggregate
+      # operator over `child_exec`.
       def build_partial(agg : Plan::Aggregate, child_exec : ExecutionPlan) : Physical::HashAggregateExec
         in_schema = child_exec.schema
         group_exprs = Array(PhysicalExpr).new(agg.group_exprs.size)
@@ -83,6 +96,8 @@ module Querious
         )
       end
 
+      # Constructs the Stage-2 `AggregateMode::Final` physical hash aggregate
+      # operator merging partial state batches from `partial_input_exec`.
       def build_final(agg : Plan::Aggregate, partial_input_exec : ExecutionPlan) : Physical::HashAggregateExec
         in_schema = agg.input.schema
         final_groups = Array(PhysicalExpr).new(agg.group_exprs.size) do |idx|
@@ -130,6 +145,7 @@ module Querious
 
       getter schema : Arrow::Schema
 
+      # Creates a placeholder stage table carrying `schema`.
       def initialize(@schema : Arrow::Schema)
       end
 
@@ -137,6 +153,7 @@ module Querious
         Boundedness::Bounded
       end
 
+      # Always raises `Error`; must be replaced via `DistributedPlan#bind_coordinator_plan` before execution.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -154,6 +171,7 @@ module Querious
 
       getter schema : Arrow::Schema
 
+      # Creates a schema-only table provider with unknown statistics.
       def initialize(@schema : Arrow::Schema)
       end
 
@@ -165,6 +183,7 @@ module Querious
         nil
       end
 
+      # Returns a `Physical::EmptyExec` matching the requested `projection`.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -182,8 +201,11 @@ module Querious
       include TableProvider
 
       getter schema : Arrow::Schema
+
+      # Pre-built physical execution plan exposed by this table provider.
       getter exec : ExecutionPlan
 
+      # Wraps `exec` as a `TableProvider` using its output schema.
       def initialize(@exec : ExecutionPlan)
         @schema = @exec.schema
       end
@@ -192,6 +214,7 @@ module Querious
         @exec.boundedness
       end
 
+      # Returns `#exec` optionally wrapped with `FilterExec`, `ProjectionExec`, and `LimitExec`.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -225,30 +248,83 @@ module Querious
     end
 
     # Multi-stage distributed execution plan produced by `DistributedPlanner`.
+    #
+    # Separates a query into a Stage-1 worker pushdown plan (`#worker_plan`),
+    # a Stage-2 coordinator/reducer merge plan (`#coordinator_post_plan`), and
+    # metadata describing the chosen `DistributedStageKind`, shuffle key columns,
+    # and pushed-down filters and projections.
+    #
+    # ```
+    # planner = Querious::Distributed::DistributedPlanner.new
+    # dist_plan = planner.plan_sql(session, "SELECT region, COUNT(*) FROM events GROUP BY region")
+    # dist_plan.stage_kind # => Querious::Distributed::DistributedStageKind::PartialFinalAggregate
+    # puts dist_plan.explain
+    # ```
     class DistributedPlan
+      # Reserved placeholder table name substituted by `#bind_coordinator_plan`.
       STAGE_PLACEHOLDER_NAME = "__distributed_stage"
 
+      # Original unoptimized `LogicalPlan` supplied to `DistributedPlanner#plan`.
       getter original_plan : LogicalPlan
+
+      # Optimized `LogicalPlan` produced by `LogicalOptimizer` before stage splitting.
       getter optimized_plan : LogicalPlan
+
+      # Multi-stage execution strategy selected for this query.
       getter stage_kind : DistributedStageKind
+
+      # Stage-1 logical plan shipped to scan workers.
       getter worker_plan : LogicalPlan
+
+      # Stage-2 coordinator/merge logical plan rooted above `PlaceholderStageTable`.
       getter coordinator_post_plan : LogicalPlan
+
+      # Split `Plan::Aggregate` node when `#stage_kind` is `PartialFinalAggregate`.
       getter aggregate_node : Plan::Aggregate?
+
+      # Output column indices used to hash-partition Stage-1 outputs (e.g. GROUP BY or PARTITION BY keys).
       getter hash_key_columns : Array(Int32)
+
+      # Leaf filter predicates pushed down into worker scans.
       getter pushed_filters : Array(LogicalExpr)
+
+      # Leaf column projection index lists pushed down per table name.
       getter pushed_projections : Hash(String, Array(Int32)?)
+
+      # Split `Plan::Join` node when `#stage_kind` is a distributed hash join.
       getter join_node : Plan::Join?
+
+      # Split `Plan::CrossJoin` node when `#stage_kind` is a broadcast cross join.
       getter cross_join_node : Plan::CrossJoin?
+
+      # Split `Plan::SetOp` node when `#stage_kind` is `DistributedSetOp`.
       getter set_op_node : Plan::SetOp?
+
+      # Split `Plan::Window` node when `#stage_kind` is `DistributedWindow`.
       getter window_node : Plan::Window?
+
+      # Split `Plan::Sort` node when `#stage_kind` is `TopN` or `GlobalSort`.
       getter sort_node : Plan::Sort?
+
+      # Split `Plan::Limit` node when `#stage_kind` is `TopN` or `GlobalLimit`.
       getter limit_node : Plan::Limit?
+
+      # Left input logical plan for two-input stages (`Join`, `CrossJoin`, `SetOp`).
       getter left_plan : LogicalPlan?
+
+      # Right input logical plan for two-input stages (`Join`, `CrossJoin`, `SetOp`).
       getter right_plan : LogicalPlan?
+
+      # Hash key column indices on `#left_plan` for `PartitionedHashJoin`.
       getter left_hash_key_columns : Array(Int32)
+
+      # Hash key column indices on `#right_plan` for `PartitionedHashJoin`.
       getter right_hash_key_columns : Array(Int32)
+
+      # Unary ancestor operators sitting strictly above the split stage operator.
       getter post_stage_ancestors : Array(LogicalPlan)
 
+      # Creates a `DistributedPlan` capturing all stage plans and routing metadata.
       def initialize(
         @original_plan : LogicalPlan,
         @optimized_plan : LogicalPlan,
@@ -273,6 +349,7 @@ module Querious
       )
       end
 
+      # Returns the final output `Arrow::Schema` of the query.
       def output_schema : Arrow::Schema
         @optimized_plan.schema
       end
@@ -299,6 +376,7 @@ module Querious
         cur
       end
 
+      # Returns a human-readable multi-line description of Stage 1 and Stage 2 plans.
       def explain : String
         String.build do |io|
           io << "DistributedPlan(kind=" << @stage_kind
@@ -366,15 +444,28 @@ module Querious
     # puts dist_plan.explain
     # ```
     class DistributedPlanner
+      # Default byte-size ceiling for selecting `BroadcastHashJoin` via table statistics (10 MiB).
       DEFAULT_BROADCAST_THRESHOLD_BYTES = 10_i64 * 1024 * 1024
-      DEFAULT_BROADCAST_THRESHOLD_ROWS  = 100_000_i64
-      DEFAULT_BROADCAST_TABLES          = Set{"resources", "scopes", "series", "dimensions", "dim", "lookup"}
 
+      # Default row-count ceiling for selecting `BroadcastHashJoin` via table statistics (100,000 rows).
+      DEFAULT_BROADCAST_THRESHOLD_ROWS = 100_000_i64
+
+      # Default lowercase table names always treated as small broadcastable dimension tables.
+      DEFAULT_BROADCAST_TABLES = Set{"resources", "scopes", "series", "dimensions", "dim", "lookup"}
+
+      # Logical optimizer invoked before decomposing plans into distributed stages.
       getter optimizer : LogicalOptimizer
+
+      # Maximum estimated right-side byte size eligible for `BroadcastHashJoin`.
       getter broadcast_threshold_bytes : Int64
+
+      # Maximum estimated right-side row count eligible for `BroadcastHashJoin`.
       getter broadcast_threshold_rows : Int64
+
+      # Lowercase table names explicitly eligible for `BroadcastHashJoin`.
       getter broadcast_tables : Set(String)
 
+      # Creates a `DistributedPlanner` with optional optimizer and broadcast join thresholds.
       def initialize(
         @optimizer : LogicalOptimizer = LogicalOptimizer.default,
         @broadcast_threshold_bytes : Int64 = DEFAULT_BROADCAST_THRESHOLD_BYTES,
@@ -385,6 +476,13 @@ module Querious
         broadcast_tables.each { |t| @broadcast_tables << t.downcase }
       end
 
+      # Parses `sql` against `session` and decomposes the resulting logical plan
+      # into a multi-stage `DistributedPlan`.
+      #
+      # ```
+      # planner = Querious::Distributed::DistributedPlanner.new
+      # dist_plan = planner.plan_sql(session, "SELECT host, AVG(cpu) FROM metrics GROUP BY host")
+      # ```
       def plan_sql(session : Session, sql : String) : DistributedPlan
         plan(session.sql(sql).build)
       end
@@ -397,6 +495,14 @@ module Querious
       private MASK_WINDOW   = 32_u8
       private MASK_DISTINCT = 64_u8
 
+      # Optimizes `logical_plan` and decomposes it into a multi-stage `DistributedPlan`
+      # choosing the appropriate `DistributedStageKind`.
+      #
+      # ```
+      # logical = session.sql("SELECT * FROM events ORDER BY ts DESC LIMIT 10").build
+      # dist_plan = planner.plan(logical)
+      # dist_plan.stage_kind # => Querious::Distributed::DistributedStageKind::TopN
+      # ```
       def plan(logical_plan : LogicalPlan) : DistributedPlan
         optimized = @optimizer.optimize(logical_plan)
         pushed_filters, pushed_projections = collect_scan_pushdowns(optimized)
