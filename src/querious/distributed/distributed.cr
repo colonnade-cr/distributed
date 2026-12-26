@@ -1214,6 +1214,7 @@ module Querious
               right_keys,
               join.join_type,
               join.schema,
+              filter: Physical::JoinFilter.for(join, left_schema, right_schema),
             )
           end
           join_exec.execute(0, build_task_context(cancel))
@@ -1802,7 +1803,7 @@ module Querious
                   break
                 rescue ex
                   err = ex
-                  break if sent_any || attempts > retries || context.cancelled?
+                  break if sent_any || attempts > retries || sender.cancelled?
                   sleep 10.milliseconds
                 ensure
                   stream.try(&.close)
@@ -1832,7 +1833,7 @@ module Querious
                 end
               else
                 first_error ||= ex
-                context.cancel
+                sender.cancel
               end
             end
           end
@@ -3183,7 +3184,7 @@ module Querious
           # 3. Rewrite join right side to scan the broadcast table on each worker
           bcast_scan = Plan::TableScan.new(bcast_name, SchemaOnlyTable.new(right_plan.schema))
           worker_join : LogicalPlan = if j = dist_plan.join_node
-            Plan::Join.new(left_plan, bcast_scan, j.on, j.join_type, j.interval, j.right_suffix)
+            Plan::Join.new(left_plan, bcast_scan, j.on, j.join_type, j.interval, j.right_suffix, j.filter)
           else
             cj = dist_plan.cross_join_node.not_nil!
             Plan::CrossJoin.new(left_plan, bcast_scan, cj.right_suffix)
@@ -3695,7 +3696,10 @@ module Querious
               end
               Physical::SymmetricHashJoinExec.new(left_exec, right_exec, left_keys, right_keys, wp.schema, iv)
             else
-              Physical::HashJoinExec.new(left_exec, right_exec, left_keys, right_keys, wp.join_type, wp.schema)
+              Physical::HashJoinExec.new(
+                left_exec, right_exec, left_keys, right_keys, wp.join_type, wp.schema,
+                filter: Physical::JoinFilter.for(wp, left_exec.schema, right_exec.schema)
+              )
             end
           when Plan::CrossJoin
             left_exec = build_branch_exec(
