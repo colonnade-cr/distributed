@@ -1214,6 +1214,7 @@ module Querious
               right_keys,
               join.join_type,
               join.schema,
+              filter: Physical::JoinFilter.for(join, left_schema, right_schema),
             )
           end
           join_exec.execute(0, build_task_context(cancel))
@@ -1802,7 +1803,7 @@ module Querious
                   break
                 rescue ex
                   err = ex
-                  break if sent_any || attempts > retries || context.cancelled?
+                  break if sent_any || attempts > retries || sender.cancelled?
                   sleep 10.milliseconds
                 ensure
                   stream.try(&.close)
@@ -1832,7 +1833,7 @@ module Querious
                 end
               else
                 first_error ||= ex
-                context.cancel
+                sender.cancel
               end
             end
           end
@@ -3134,9 +3135,9 @@ module Querious
               begin
                 src = Physical::MemorySourceExec.new(right_plan.schema, retained_for_ep)
                 ctx = TaskContext.new(RuntimeEnv.new(memory_pool: pool, execution_context: @execution_context))
-                @client_pool.with_client(ep.host, ep.port) do |client|
-                  # Create a fresh stream inside `with_client` so a transparent reconnect
-                  # retry broadcasts all right-side rows rather than an exhausted stream!
+                # Safe to repeat: the worker replaces a table that it already has.
+                with_reconnect(ep) do |client|
+                  # A repetition needs a stream of its own, because the first is used up.
                   stream = src.execute(0, ctx)
                   begin
                     client.do_put(
@@ -3183,7 +3184,7 @@ module Querious
           # 3. Rewrite join right side to scan the broadcast table on each worker
           bcast_scan = Plan::TableScan.new(bcast_name, SchemaOnlyTable.new(right_plan.schema))
           worker_join : LogicalPlan = if j = dist_plan.join_node
-            Plan::Join.new(left_plan, bcast_scan, j.on, j.join_type, j.interval, j.right_suffix)
+            Plan::Join.new(left_plan, bcast_scan, j.on, j.join_type, j.interval, j.right_suffix, j.filter)
           else
             cj = dist_plan.cross_join_node.not_nil!
             Plan::CrossJoin.new(left_plan, bcast_scan, cj.right_suffix)
@@ -3695,7 +3696,10 @@ module Querious
               end
               Physical::SymmetricHashJoinExec.new(left_exec, right_exec, left_keys, right_keys, wp.schema, iv)
             else
-              Physical::HashJoinExec.new(left_exec, right_exec, left_keys, right_keys, wp.join_type, wp.schema)
+              Physical::HashJoinExec.new(
+                left_exec, right_exec, left_keys, right_keys, wp.join_type, wp.schema,
+                filter: Physical::JoinFilter.for(wp, left_exec.schema, right_exec.schema)
+              )
             end
           when Plan::CrossJoin
             left_exec = build_branch_exec(
@@ -3832,9 +3836,24 @@ module Querious
         descriptor : Arrow::Flight::FlightDescriptor,
         headers : Hash(String, String),
       ) : Arrow::Schema
-        @client_pool.with_client(endpoint.host, endpoint.port) do |client|
+        with_reconnect(endpoint) do |client|
           info = client.get_flight_info(descriptor, headers: headers)
           Arrow::Flight::WireCodec.decode_schema(info.schema_bytes)
+        end
+      end
+
+      # Yields a client, again with another connection if it is lost. The pool only does so
+      # if the worker can't have handled the request, so this is for what may happen twice.
+      private def with_reconnect(ep : WorkerEndpoint, & : Arrow::Flight::FlightClient -> T) : T forall T
+        attempts = 0
+        loop do
+          attempts += 1
+          begin
+            return @client_pool.with_client(ep.host, ep.port) { |client| yield client }
+          rescue ex : IO::Error | OpenSSL::SSL::Error
+            raise ex if ex.is_a?(IO::TimeoutError) || attempts > @max_retries
+            sleep 10.milliseconds
+          end
         end
       end
 

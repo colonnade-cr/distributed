@@ -729,6 +729,32 @@ describe "Querious Distributed Execution (Mini-Ballista over Arrow Flight + Subs
           rjoin_res.release
         end
 
+        # 3b. Join predicates other than equality reach the workers for both strategies
+        {
+          "SELECT sales.order_id, resources.tier AS v FROM sales LEFT JOIN resources ON sales.region = resources.region AND resources.tier <> sales.region AND sales.order_id > 5 ORDER BY sales.order_id" => {
+            Querious::Distributed::DistributedStageKind::BroadcastHashJoin,
+            [{1_i64, nil}, {2_i64, nil}, {3_i64, nil}, {4_i64, nil}, {5_i64, nil}, {6_i64, "T1"}, {7_i64, "T2"}],
+          },
+          "SELECT sales.order_id, shipments.carrier AS v FROM sales LEFT JOIN shipments ON sales.order_id = shipments.order_id AND shipments.carrier > sales.region ORDER BY sales.order_id" => {
+            Querious::Distributed::DistributedStageKind::PartitionedHashJoin,
+            [{1_i64, nil}, {2_i64, nil}, {3_i64, nil}, {4_i64, nil}, {5_i64, "ups"}, {6_i64, nil}, {7_i64, nil}],
+          },
+        }.each do |filter_sql, (kind, expected_rows)|
+          filter_res = coord.execute_distributed_query(filter_sql, pool: pool)
+          begin
+            filter_res.plan.stage_kind.should eq(kind)
+            rows = [] of {Int64, String?}
+            filter_res.batches.each do |b|
+              oid = b[0].as(Arrow::Int64Array)
+              val = b[1].as(Arrow::Utf8ViewArray)
+              b.row_count.times { |i| rows << {oid[i].not_nil!, val.null?(i) ? nil : val[i]} }
+            end
+            rows.should eq(expected_rows)
+          ensure
+            filter_res.release
+          end
+        end
+
         # 4. GlobalSort (unbounded ORDER BY without LIMIT -> local sort + streaming k-way merge-sort!)
         gsort_res = coord.execute_distributed_query(
           "SELECT region, amount FROM sales ORDER BY amount DESC, region ASC",
