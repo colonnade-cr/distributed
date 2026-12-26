@@ -3135,9 +3135,9 @@ module Querious
               begin
                 src = Physical::MemorySourceExec.new(right_plan.schema, retained_for_ep)
                 ctx = TaskContext.new(RuntimeEnv.new(memory_pool: pool, execution_context: @execution_context))
-                @client_pool.with_client(ep.host, ep.port) do |client|
-                  # Create a fresh stream inside `with_client` so a transparent reconnect
-                  # retry broadcasts all right-side rows rather than an exhausted stream!
+                # Safe to repeat: the worker replaces a table that it already has.
+                with_reconnect(ep) do |client|
+                  # A repetition needs a stream of its own, because the first is used up.
                   stream = src.execute(0, ctx)
                   begin
                     client.do_put(
@@ -3836,9 +3836,24 @@ module Querious
         descriptor : Arrow::Flight::FlightDescriptor,
         headers : Hash(String, String),
       ) : Arrow::Schema
-        @client_pool.with_client(endpoint.host, endpoint.port) do |client|
+        with_reconnect(endpoint) do |client|
           info = client.get_flight_info(descriptor, headers: headers)
           Arrow::Flight::WireCodec.decode_schema(info.schema_bytes)
+        end
+      end
+
+      # Yields a client, again with another connection if it is lost. The pool only does so
+      # if the worker can't have handled the request, so this is for what may happen twice.
+      private def with_reconnect(ep : WorkerEndpoint, & : Arrow::Flight::FlightClient -> T) : T forall T
+        attempts = 0
+        loop do
+          attempts += 1
+          begin
+            return @client_pool.with_client(ep.host, ep.port) { |client| yield client }
+          rescue ex : IO::Error | OpenSSL::SSL::Error
+            raise ex if ex.is_a?(IO::TimeoutError) || attempts > @max_retries
+            sleep 10.milliseconds
+          end
         end
       end
 
