@@ -13,7 +13,7 @@ license: MIT
 dependencies:
   arrow-flight:
     github: arrow-cr/arrow-flight
-    branch: main
+    version: ~> 1.0.0
   querious-substrait:
     github: querious-cr/substrait
     branch: main
