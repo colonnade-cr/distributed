@@ -1,5 +1,5 @@
 require "json"
-require "../src/querious-distributed"
+require "../src/colonnade-distributed"
 
 module DistributedBench
   struct BenchResult
@@ -112,10 +112,10 @@ module DistributedBench
       Arrow::Field.new("carrier", Arrow::DataType.utf8_view, nullable: false),
     ])
 
-    session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-    session.register_table("events", Querious::Distributed::SchemaOnlyTable.new(events_schema))
-    session.register_table("resources", Querious::Distributed::SchemaOnlyTable.new(resources_schema))
-    session.register_table("shipments", Querious::Distributed::SchemaOnlyTable.new(shipments_schema))
+    session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+    session.register_table("events", Colonnade::Distributed::SchemaOnlyTable.new(events_schema))
+    session.register_table("resources", Colonnade::Distributed::SchemaOnlyTable.new(resources_schema))
+    session.register_table("shipments", Colonnade::Distributed::SchemaOnlyTable.new(shipments_schema))
 
     logical_plans = [
       session.sql(
@@ -136,7 +136,7 @@ module DistributedBench
       ).build,
     ]
 
-    planner = Querious::Distributed::DistributedPlanner.new
+    planner = Colonnade::Distributed::DistributedPlanner.new
 
     # 1. DistributedPlanner splitting 1,000 SQL aggregate/join/window logical plans
     sink = 0_i64
@@ -159,13 +159,13 @@ module DistributedBench
       Arrow::Float64Array.from_values([100.5, 240.0, 88.25, 312.75], pool: pool),
     ] of Arrow::ColumnArray)
 
-    cache = Querious::Distributed::QueryResultCache.new(max_bytes: 64_i64 * 1024 * 1024)
+    cache = Colonnade::Distributed::QueryResultCache.new(max_bytes: 64_i64 * 1024 * 1024)
     now_ns = Time.utc.to_unix_ns.to_i64
     hour_ns = 3_600_000_000_000_i64
-    keys = Array(Querious::Distributed::QueryCacheKey).new(64) do |i|
+    keys = Array(Colonnade::Distributed::QueryCacheKey).new(64) do |i|
       bucket_end = now_ns - (i + 2).to_i64 * hour_ns
       bucket_start = bucket_end - hour_ns
-      Querious::Distributed::QueryCacheKey.new(
+      Colonnade::Distributed::QueryCacheKey.new(
         tenant_id: "tenant-#{i & 7}",
         normalized_query_hash: (0x9E3779B97F4A7C15_u64 &+ i.to_u64),
         bucket_start_ns: bucket_start,
@@ -199,7 +199,7 @@ module DistributedBench
 
     raise "unreachable" if sink == 0_i64
 
-    report = BenchReport.new("querious-distributed", results)
+    report = BenchReport.new("colonnade-distributed", results)
     if json_mode
       puts report.to_json
     else

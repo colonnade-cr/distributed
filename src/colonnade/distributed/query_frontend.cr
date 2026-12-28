@@ -2,12 +2,12 @@ require "sync"
 require "wait_group"
 require "./distributed"
 
-module Querious
+module Colonnade
   module Distributed
     # A single half-open time sub-window `[start_ns, end_ns)` produced by `TimeRangeSplitter`.
     #
     # ```
-    # win = Querious::Distributed::TimeWindow.new(0_i64, 3_600_000_000_000_i64)
+    # win = Colonnade::Distributed::TimeWindow.new(0_i64, 3_600_000_000_000_i64)
     # win.immutable?(now_ns: 7_200_000_000_000_i64, safety_lag_ns: 300_000_000_000_i64) # => true
     # ```
     struct TimeWindow
@@ -36,7 +36,7 @@ module Querious
     # identical cache keys across overlapping queries and execute in parallel.
     #
     # ```
-    # windows = Querious::Distributed::TimeRangeSplitter.split(
+    # windows = Colonnade::Distributed::TimeRangeSplitter.split(
     #   start_ns: 0_i64,
     #   end_ns: 7_200_000_000_000_i64,
     #   split_interval: 1.hour,
@@ -80,8 +80,8 @@ module Querious
     # time column name, and cold-tier inclusion into a pre-hashed value type.
     #
     # ```
-    # hash = Querious::Distributed::QueryFrontend.normalize_query_hash("SELECT COUNT(*) FROM logs")
-    # key = Querious::Distributed::QueryCacheKey.new("tenant-a", hash, 0_i64, 3_600_000_000_000_i64)
+    # hash = Colonnade::Distributed::QueryFrontend.normalize_query_hash("SELECT COUNT(*) FROM logs")
+    # key = Colonnade::Distributed::QueryCacheKey.new("tenant-a", hash, 0_i64, 3_600_000_000_000_i64)
     # ```
     struct QueryCacheKey
       # Tenant identifier isolating cached query results across tenants.
@@ -153,7 +153,7 @@ module Querious
     # ownership and hit/miss/eviction metrics.
     #
     # ```
-    # cache = Querious::Distributed::QueryResultCache.new(
+    # cache = Colonnade::Distributed::QueryResultCache.new(
     #   max_bytes: 64_i64 * 1024 * 1024,
     #   cache_safety_lag: 5.minutes,
     # )
@@ -474,7 +474,7 @@ module Querious
     # `DistributedCoordinator` with exact multi-window result merging.
     #
     # ```
-    # frontend = Querious::Distributed::QueryFrontend.new(
+    # frontend = Colonnade::Distributed::QueryFrontend.new(
     #   coordinator,
     #   split_interval: 1.hour,
     #   max_parallel_splits: 4,

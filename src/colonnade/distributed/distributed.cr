@@ -3,24 +3,24 @@ require "json"
 require "sync"
 require "wait_group"
 require "arrow-flight"
-require "querious-substrait"
-require "querious-cluster"
-require "querious-engine"
+require "colonnade-substrait"
+require "colonnade-cluster"
+require "colonnade-engine"
 require "./planner"
 
-module Querious
+module Colonnade
   # Multi-stage distributed query execution engine layered over Apache Arrow
   # Flight HTTP/2 gRPC transport (`arrow-flight`), Substrait Protobuf plan
-  # serialization (`Querious::Substrait`), and SWIM cluster gossip topology
-  # (`Querious::Cluster`).
+  # serialization (`Colonnade::Substrait`), and SWIM cluster gossip topology
+  # (`Colonnade::Cluster`).
   #
   # ```
-  # require "querious-distributed"
+  # require "colonnade-distributed"
   #
-  # worker = Querious::Distributed::FlightWorkerNode.new("worker-1", Querious::Session.new)
+  # worker = Colonnade::Distributed::FlightWorkerNode.new("worker-1", Colonnade::Session.new)
   # worker.start
   #
-  # coordinator = Querious::Distributed::DistributedCoordinator.new([worker.endpoint])
+  # coordinator = Colonnade::Distributed::DistributedCoordinator.new([worker.endpoint])
   # begin
   #   batches = coordinator.execute_distributed_sql("SELECT 1 + 2 AS total")
   #   batches.each(&.release)
@@ -39,7 +39,7 @@ module Querious
     # Network address and identity of a remote distributed worker node.
     #
     # ```
-    # ep = Querious::Distributed::WorkerEndpoint.new("worker-1", "127.0.0.1", 8815)
+    # ep = Colonnade::Distributed::WorkerEndpoint.new("worker-1", "127.0.0.1", 8815)
     # ep.uri # => "grpc://127.0.0.1:8815"
     # ```
     struct WorkerEndpoint
@@ -95,10 +95,10 @@ module Querious
     #   lexicographically and deals files round-robin for strict count balance.
     #
     # ```
-    # splits = Querious::Distributed.assign_cold_splits(
+    # splits = Colonnade::Distributed.assign_cold_splits(
     #   ["s3://bucket/part-0.parquet", "s3://bucket/part-1.parquet"],
     #   [worker1.endpoint, worker2.endpoint],
-    #   strategy: Querious::Distributed::SplitAssignmentStrategy::RoundRobin,
+    #   strategy: Colonnade::Distributed::SplitAssignmentStrategy::RoundRobin,
     # )
     # ```
     def self.assign_cold_splits(
@@ -141,8 +141,8 @@ module Querious
     # scanned by a `FlightWorkerService` RPC.
     #
     # ```
-    # Querious::Distributed::AssignedFilesContext.with_files(["part-0.parquet"]) do
-    #   Querious::Distributed::AssignedFilesContext.current # => ["part-0.parquet"]
+    # Colonnade::Distributed::AssignedFilesContext.with_files(["part-0.parquet"]) do
+    #   Colonnade::Distributed::AssignedFilesContext.current # => ["part-0.parquet"]
     # end
     # ```
     module AssignedFilesContext
@@ -243,7 +243,7 @@ module Querious
     # and records which files were scanned for observability/verification.
     #
     # ```
-    # table = Querious::Distributed::ShardedColdTable.new(schema, {
+    # table = Colonnade::Distributed::ShardedColdTable.new(schema, {
     #   "cold/part-0.parquet" => [batch0],
     #   "cold/part-1.parquet" => [batch1],
     # })
@@ -769,7 +769,7 @@ module Querious
       # Reserved table name prefix used for temporary broadcast-join tables registered via `DoPut`.
       BROADCAST_PREFIX = "__broadcast_"
 
-      # Local `Querious::Session` backing SQL/Substrait execution and table registration.
+      # Local `Colonnade::Session` backing SQL/Substrait execution and table registration.
       getter session : Session
 
       # Logical identifier of this worker node.
@@ -1328,7 +1328,7 @@ module Querious
           key_indices.each do |col_idx|
             col = dense[col_idx]
             if col.is_a?(Arrow::ConstantArray)
-              key_cols << Querious.materialize_if_constant(col, pool)
+              key_cols << Colonnade.materialize_if_constant(col, pool)
             else
               key_cols << col.retain
             end
@@ -1518,7 +1518,7 @@ module Querious
     # shuffle-stage TTL reaper fiber and optional disk-backed shuffle spilling.
     #
     # ```
-    # worker = Querious::Distributed::FlightWorkerNode.new("worker-1", Querious::Session.new)
+    # worker = Colonnade::Distributed::FlightWorkerNode.new("worker-1", Colonnade::Session.new)
     # worker.start
     # puts "Listening on #{worker.endpoint}"
     # worker.stop
@@ -1527,7 +1527,7 @@ module Querious
       # Logical identifier of this worker node.
       getter worker_id : String
 
-      # Local `Querious::Session` serving tables and queries on this worker.
+      # Local `Colonnade::Session` serving tables and queries on this worker.
       getter session : Session
 
       # Underlying `FlightWorkerService` handling Arrow Flight RPCs.
@@ -1653,7 +1653,7 @@ module Querious
     # `SortExec`, `LimitExec`, etc.).
     #
     # ```
-    # exchange = Querious::Distributed::FlightExchangeExec.for_ticket(
+    # exchange = Colonnade::Distributed::FlightExchangeExec.for_ticket(
     #   schema,
     #   [worker1.endpoint, worker2.endpoint],
     #   Arrow::Flight::Ticket.new("sql:SELECT * FROM events"),
@@ -2265,14 +2265,14 @@ module Querious
       end
     end
 
-    # Multi-stage distributed query coordinator integrated with `querious-cluster`
+    # Multi-stage distributed query coordinator integrated with `colonnade-cluster`
     # (`NodeRole::Ingester` hot fan-out + `NodeRole::QueryWorker` cold/reduce routing),
     # pooled `FlightClientPool`, automatic `DistributedPlanner`, sharded cold splits,
     # worker-to-worker hash shuffle (for aggregates, joins, and windows), streaming
     # k-way merge-sort, per-leg retry/timeout, and partial-failure warning metadata.
     #
     # ```
-    # coordinator = Querious::Distributed::DistributedCoordinator.new([worker.endpoint])
+    # coordinator = Colonnade::Distributed::DistributedCoordinator.new([worker.endpoint])
     # result = coordinator.execute_distributed_query("SELECT COUNT(*) FROM events")
     # puts "Rows: #{result.row_count}"
     # result.release
@@ -2359,7 +2359,7 @@ module Querious
       # peers and cold/reduce workloads to `NodeRole::QueryWorker` peers.
       #
       # ```
-      # coordinator = Querious::Distributed::DistributedCoordinator.from_cluster(
+      # coordinator = Colonnade::Distributed::DistributedCoordinator.from_cluster(
       #   membership,
       #   tenant_id: "acme",
       #   allow_partial_results: true,
@@ -2702,7 +2702,7 @@ module Querious
       end
 
       # Serializes `plan` to official Substrait Protobuf bytes via
-      # `Querious::Substrait.to_bytes`, sends it to every worker over Arrow
+      # `Colonnade::Substrait.to_bytes`, sends it to every worker over Arrow
       # Flight, and pulls results in parallel via `FlightExchangeExec`.
       #
       # ```

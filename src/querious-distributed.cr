@@ -1,6 +1,0 @@
-require "arrow-flight"
-require "querious-substrait"
-require "querious-cluster"
-require "./querious/distributed/planner"
-require "./querious/distributed/distributed"
-require "./querious/distributed/query_frontend"
