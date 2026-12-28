@@ -1,11 +1,11 @@
-name: querious-distributed
+name: colonnade-distributed
 version: 0.1.0
 
 authors:
   - Stephen Belanger
 
 description: |
-  Multi-stage distributed query engine over Apache Arrow Flight, Substrait, and Cluster gossip for Querious.
+  Multi-stage distributed query engine over Apache Arrow Flight, Substrait, and Cluster gossip for Colonnade.
 
 crystal: '>= 1.22.0'
 license: MIT
@@ -14,9 +14,9 @@ dependencies:
   arrow-flight:
     github: arrow-cr/arrow-flight
     version: ~> 1.0.0
-  querious-substrait:
-    github: querious-cr/substrait
+  colonnade-substrait:
+    github: colonnade-cr/substrait
     branch: main
-  querious-cluster:
-    github: querious-cr/cluster
+  colonnade-cluster:
+    github: colonnade-cr/cluster
     branch: main
