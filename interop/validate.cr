@@ -1,6 +1,6 @@
-require "../src/colonnade-distributed"
+require "../src/queryflow-distributed"
 
-include Colonnade
+include QueryFlow
 
 # ---------------------------------------------------------------------------
 # Helpers & Differential Row Comparison
@@ -203,7 +203,7 @@ end
 # Main Differential Oracle & Fault-Injection Validation
 # ---------------------------------------------------------------------------
 
-puts "=== colonnade-distributed 3-Worker Differential SQL Oracle & Fault Validation ==="
+puts "=== queryflow-distributed 3-Worker Differential SQL Oracle & Fault Validation ==="
 
 # Dedicated MemoryPools per node so we verify ZERO memory leaks everywhere!
 w_pools = Array(Arrow::MemoryPool).new(3) { Arrow::MemoryPool.new }
@@ -509,4 +509,4 @@ end
 assert_true(coord_pool.used_bytes == 0_i64, "Memory leak in coordinator pool: #{coord_pool.used_bytes} bytes still allocated!")
 assert_true(oracle_pool.used_bytes == 0_i64, "Memory leak in oracle pool: #{oracle_pool.used_bytes} bytes still allocated!")
 
-puts "=== PASS: colonnade-distributed (38 differential queries, worker failure verified, 0 MemoryPool leaks across all 5 pools) ==="
+puts "=== PASS: queryflow-distributed (38 differential queries, worker failure verified, 0 MemoryPool leaks across all 5 pools) ==="
