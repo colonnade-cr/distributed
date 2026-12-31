@@ -2677,6 +2677,21 @@ module QueryFlow
         collect_exchange(exchange, pool)
       end
 
+      # Scoped block form of `#execute_distributed_sql`: yields all collected
+      # `RecordBatch`es and deterministically releases them when the block exits.
+      def execute_distributed_sql(
+        sql : String,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        & : Array(Arrow::RecordBatch) -> U
+      ) : U forall U
+        batches = execute_distributed_sql(sql, pool: pool)
+        begin
+          yield batches
+        ensure
+          batches.each(&.release)
+        end
+      end
+
       # Executes a 2-stage distributed aggregation with explicit `worker_sql` and `merge_sql`.
       def execute_distributed_aggregate(
         worker_sql : String,
