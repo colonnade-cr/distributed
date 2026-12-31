@@ -1,6 +1,6 @@
 require "./spec_helper"
 
-describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Substrait)" do
+describe "QueryFlow Distributed Execution (Mini-Ballista over Arrow Flight + Substrait)" do
   it "executes distributed SQL, 2-stage distributed aggregates, Substrait plans, and hash-repartitioned shuffles across 2 workers with zero memory leaks" do
     with_checked_pool do |w1_pool|
       with_checked_pool do |w2_pool|
@@ -14,7 +14,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           ])
 
           # Worker 1 partition
-          s1 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: w1_pool, execution_context: ctx))
+          s1 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: w1_pool, execution_context: ctx))
           b1 = Arrow::RecordBatch.new(schema, [
             Arrow::Utf8ViewArray.from_values(["east", "west", "east"], pool: w1_pool),
             Arrow::Float64Array.from_values([10.0, 50.0, 30.0], pool: w1_pool),
@@ -23,7 +23,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           t1 = s1.register_batches("sales", schema, [b1])
 
           # Worker 2 partition
-          s2 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: w2_pool, execution_context: ctx))
+          s2 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: w2_pool, execution_context: ctx))
           b2 = Arrow::RecordBatch.new(schema, [
             Arrow::Utf8ViewArray.from_values(["east", "north", "west"], pool: w2_pool),
             Arrow::Float64Array.from_values([25.0, 100.0, 20.0], pool: w2_pool),
@@ -31,13 +31,13 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           ] of Arrow::ColumnArray)
           t2 = s2.register_batches("sales", schema, [b2])
 
-          worker1 = Colonnade::Distributed::FlightWorkerNode.new("worker-1", s1, host: "127.0.0.1", port: 0, exec_ctx: ctx)
-          worker2 = Colonnade::Distributed::FlightWorkerNode.new("worker-2", s2, host: "127.0.0.1", port: 0, exec_ctx: ctx)
+          worker1 = QueryFlow::Distributed::FlightWorkerNode.new("worker-1", s1, host: "127.0.0.1", port: 0, exec_ctx: ctx)
+          worker2 = QueryFlow::Distributed::FlightWorkerNode.new("worker-2", s2, host: "127.0.0.1", port: 0, exec_ctx: ctx)
           worker1.start
           worker2.start
 
           begin
-            coord = Colonnade::Distributed::DistributedCoordinator.new(
+            coord = QueryFlow::Distributed::DistributedCoordinator.new(
               [worker1.endpoint, worker2.endpoint],
               execution_context: ctx,
             )
@@ -103,7 +103,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
             worker2.service.active_stage_count.should eq(0)
 
             # 4. Ship a Substrait Protobuf LogicalPlan to both workers over Arrow Flight
-            plan_session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: coord_pool))
+            plan_session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: coord_pool))
             plan_session.register_batches("sales", schema, [] of Arrow::RecordBatch)
             logical_plan = plan_session.sql("SELECT region, amount FROM sales WHERE qty >= 3").build
 
@@ -185,7 +185,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           ])
 
           # Worker 1 rows
-          s1 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: w1_pool, execution_context: ctx))
+          s1 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: w1_pool, execution_context: ctx))
           b1 = Arrow::RecordBatch.new(schema, [
             Arrow::Utf8ViewArray.from_values(["acme", "acme", "acme", "other"], pool: w1_pool),
             Arrow::Int64Array.from_values([1000_i64, 1500_i64, 2000_i64, 1500_i64], pool: w1_pool),
@@ -197,7 +197,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           t1 = s1.register_batches("events", schema, [b1])
 
           # Worker 2 rows
-          s2 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: w2_pool, execution_context: ctx))
+          s2 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: w2_pool, execution_context: ctx))
           b2 = Arrow::RecordBatch.new(schema, [
             Arrow::Utf8ViewArray.from_values(["acme", "acme", "acme", "acme"], pool: w2_pool),
             Arrow::Int64Array.from_values([1200_i64, 1800_i64, 500_i64, 2500_i64], pool: w2_pool),
@@ -208,12 +208,12 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           ] of Arrow::ColumnArray)
           t2 = s2.register_batches("events", schema, [b2])
 
-          w1 = Colonnade::Distributed::FlightWorkerNode.new("w1", s1, host: "127.0.0.1", port: 0, exec_ctx: ctx)
-          w2 = Colonnade::Distributed::FlightWorkerNode.new("w2", s2, host: "127.0.0.1", port: 0, exec_ctx: ctx)
+          w1 = QueryFlow::Distributed::FlightWorkerNode.new("w1", s1, host: "127.0.0.1", port: 0, exec_ctx: ctx)
+          w2 = QueryFlow::Distributed::FlightWorkerNode.new("w2", s2, host: "127.0.0.1", port: 0, exec_ctx: ctx)
           w1.start
           w2.start
 
-          coord = Colonnade::Distributed::DistributedCoordinator.new([w1.endpoint, w2.endpoint], execution_context: ctx)
+          coord = QueryFlow::Distributed::DistributedCoordinator.new([w1.endpoint, w2.endpoint], execution_context: ctx)
           begin
             # 1. Full Partial->Final Aggregate with COUNT, SUM, MIN, MAX, AVG, STDDEV_POP, VAR_POP,
             #    APPROX_COUNT_DISTINCT (HLL), APPROX_PERCENTILE (TDigest), tenant+time filter pushdown,
@@ -244,7 +244,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
 
             res = coord.execute_distributed_query(agg_sql, pool: coord_pool)
             begin
-              res.plan.stage_kind.should eq(Colonnade::Distributed::DistributedStageKind::PartialFinalAggregate)
+              res.plan.stage_kind.should eq(QueryFlow::Distributed::DistributedStageKind::PartialFinalAggregate)
               res.warnings.should be_empty
 
               # Verify column projection pushdown omitted `unused_blob` (col index 5)!
@@ -279,7 +279,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
               pool: coord_pool,
             )
             begin
-              global_res.plan.stage_kind.should eq(Colonnade::Distributed::DistributedStageKind::PartialFinalAggregate)
+              global_res.plan.stage_kind.should eq(QueryFlow::Distributed::DistributedStageKind::PartialFinalAggregate)
               gb = global_res.batches[0]
               gb["c"].as(Arrow::Int64Array).to_a.should eq([6_i64])
               gb["a"].as(Arrow::Float64Array)[0].not_nil!.should be_close((10 + 20 + 100 + 30 + 200 + 50) / 6.0, 1e-6)
@@ -293,7 +293,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
               pool: coord_pool,
             )
             begin
-              topn_res.plan.stage_kind.should eq(Colonnade::Distributed::DistributedStageKind::TopN)
+              topn_res.plan.stage_kind.should eq(QueryFlow::Distributed::DistributedStageKind::TopN)
               amounts = [] of Float64
               topn_res.batches.each do |tb|
                 arr = tb["amount"].as(Arrow::Float64Array)
@@ -311,7 +311,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
               pool: coord_pool,
             )
             begin
-              dist_res.plan.stage_kind.should eq(Colonnade::Distributed::DistributedStageKind::Distinct)
+              dist_res.plan.stage_kind.should eq(QueryFlow::Distributed::DistributedStageKind::Distinct)
               regions = [] of String
               dist_res.batches.each do |db|
                 arr = db["region"].as(Arrow::Utf8ViewArray)
@@ -347,14 +347,14 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
       ])
 
       # 2 Leaf data workers
-      s_leaf1 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s_leaf1 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       b_leaf1 = Arrow::RecordBatch.new(schema, [
         Arrow::Utf8ViewArray.from_values(["east", "west", "south"], pool: pool),
         Arrow::Float64Array.from_values([10.0, 40.0, 5.0], pool: pool),
       ] of Arrow::ColumnArray)
       t_leaf1 = s_leaf1.register_batches("sales", schema, [b_leaf1])
 
-      s_leaf2 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s_leaf2 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       b_leaf2 = Arrow::RecordBatch.new(schema, [
         Arrow::Utf8ViewArray.from_values(["east", "north", "west"], pool: pool),
         Arrow::Float64Array.from_values([30.0, 100.0, 60.0], pool: pool),
@@ -362,18 +362,18 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
       t_leaf2 = s_leaf2.register_batches("sales", schema, [b_leaf2])
 
       # 2 Reduce workers (empty table stub for schema planning; no raw rows!)
-      s_red1 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s_red1 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       t_red1 = s_red1.register_batches("sales", schema, [] of Arrow::RecordBatch)
-      s_red2 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s_red2 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       t_red2 = s_red2.register_batches("sales", schema, [] of Arrow::RecordBatch)
 
-      leaf1 = Colonnade::Distributed::FlightWorkerNode.new("leaf-1", s_leaf1, port: 0, exec_ctx: ctx, stage_ttl: 60.milliseconds, reap_interval: 20.milliseconds)
-      leaf2 = Colonnade::Distributed::FlightWorkerNode.new("leaf-2", s_leaf2, port: 0, exec_ctx: ctx, stage_ttl: 60.milliseconds, reap_interval: 20.milliseconds)
-      red1 = Colonnade::Distributed::FlightWorkerNode.new("red-1", s_red1, port: 0, exec_ctx: ctx)
-      red2 = Colonnade::Distributed::FlightWorkerNode.new("red-2", s_red2, port: 0, exec_ctx: ctx)
+      leaf1 = QueryFlow::Distributed::FlightWorkerNode.new("leaf-1", s_leaf1, port: 0, exec_ctx: ctx, stage_ttl: 60.milliseconds, reap_interval: 20.milliseconds)
+      leaf2 = QueryFlow::Distributed::FlightWorkerNode.new("leaf-2", s_leaf2, port: 0, exec_ctx: ctx, stage_ttl: 60.milliseconds, reap_interval: 20.milliseconds)
+      red1 = QueryFlow::Distributed::FlightWorkerNode.new("red-1", s_red1, port: 0, exec_ctx: ctx)
+      red2 = QueryFlow::Distributed::FlightWorkerNode.new("red-2", s_red2, port: 0, exec_ctx: ctx)
       [leaf1, leaf2, red1, red2].each(&.start)
 
-      coord = Colonnade::Distributed::DistributedCoordinator.new(
+      coord = QueryFlow::Distributed::DistributedCoordinator.new(
         [leaf1.endpoint, leaf2.endpoint],
         execution_context: ctx,
         reduce_endpoints: [red1.endpoint, red2.endpoint],
@@ -407,7 +407,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         [leaf1, leaf2, red1, red2].each { |n| n.service.active_stage_count.should eq(0) }
 
         # Simulate coordinator crash leaving an orphan shuffle stage on leaf1 -> TTL reaper frees it!
-        orphan_req = Colonnade::Distributed::StageRequest.new(stage_id: "orphan-stage", sql: "SELECT region, amount FROM sales")
+        orphan_req = QueryFlow::Distributed::StageRequest.new(stage_id: "orphan-stage", sql: "SELECT region, amount FROM sales")
         coord.client_pool.with_client(leaf1.host, leaf1.port) do |c|
           c.do_action(Arrow::Flight::Action.new("execute_stage", orphan_req.to_proto))
         end
@@ -432,73 +432,73 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
       ])
 
       # 2 Ingesters (hot data) + 1 QueryWorker (cold storage)
-      s_ing1 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s_ing1 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       t_ing1 = s_ing1.register_batches("metrics", schema, [Arrow::RecordBatch.new(schema, [
         Arrow::Utf8ViewArray.from_values(["east", "west"], pool: pool),
         Arrow::Float64Array.from_values([10.0, 20.0], pool: pool),
       ] of Arrow::ColumnArray)])
 
-      s_ing2 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s_ing2 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       t_ing2 = s_ing2.register_batches("metrics", schema, [Arrow::RecordBatch.new(schema, [
         Arrow::Utf8ViewArray.from_values(["east"], pool: pool),
         Arrow::Float64Array.from_values([30.0], pool: pool),
       ] of Arrow::ColumnArray)])
 
-      s_cold = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s_cold = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       t_cold = s_cold.register_batches("metrics", schema, [Arrow::RecordBatch.new(schema, [
         Arrow::Utf8ViewArray.from_values(["east", "west"], pool: pool),
         Arrow::Float64Array.from_values([100.0, 200.0], pool: pool),
       ] of Arrow::ColumnArray)])
 
-      w_ing1 = Colonnade::Distributed::FlightWorkerNode.new("ing-1", s_ing1, port: 0, exec_ctx: ctx, role: Colonnade::Cluster::NodeRole::Ingester)
-      w_ing2 = Colonnade::Distributed::FlightWorkerNode.new("ing-2", s_ing2, port: 0, exec_ctx: ctx, role: Colonnade::Cluster::NodeRole::Ingester)
-      w_cold = Colonnade::Distributed::FlightWorkerNode.new("qw-cold", s_cold, port: 0, exec_ctx: ctx, role: Colonnade::Cluster::NodeRole::QueryWorker)
+      w_ing1 = QueryFlow::Distributed::FlightWorkerNode.new("ing-1", s_ing1, port: 0, exec_ctx: ctx, role: QueryFlow::Cluster::NodeRole::Ingester)
+      w_ing2 = QueryFlow::Distributed::FlightWorkerNode.new("ing-2", s_ing2, port: 0, exec_ctx: ctx, role: QueryFlow::Cluster::NodeRole::Ingester)
+      w_cold = QueryFlow::Distributed::FlightWorkerNode.new("qw-cold", s_cold, port: 0, exec_ctx: ctx, role: QueryFlow::Cluster::NodeRole::QueryWorker)
       [w_ing1, w_ing2, w_cold].each(&.start)
 
-      m_coord = Colonnade::Cluster::ClusterMembership.join(Colonnade::Cluster::ClusterConfig.new(
+      m_coord = QueryFlow::Cluster::ClusterMembership.join(QueryFlow::Cluster::ClusterConfig.new(
         node_id: "coord-node",
         cluster_id: "dist-hot-cold",
         gossip_listen_addr: "127.0.0.1:0",
         query_addr: "127.0.0.1:19998",
         gossip_interval: 20.milliseconds,
-        role: Colonnade::Cluster::NodeRole::QueryWorker,
+        role: QueryFlow::Cluster::NodeRole::QueryWorker,
       ))
-      m_ing1 = Colonnade::Cluster::ClusterMembership.join(Colonnade::Cluster::ClusterConfig.new(
+      m_ing1 = QueryFlow::Cluster::ClusterMembership.join(QueryFlow::Cluster::ClusterConfig.new(
         node_id: "ing-1",
         cluster_id: "dist-hot-cold",
         gossip_listen_addr: "127.0.0.1:0",
         query_addr: "127.0.0.1:#{w_ing1.port}",
-        seeds: Colonnade::Cluster::SeedSource.static([m_coord.gossip_addr]),
+        seeds: QueryFlow::Cluster::SeedSource.static([m_coord.gossip_addr]),
         gossip_interval: 20.milliseconds,
-        role: Colonnade::Cluster::NodeRole::Ingester,
+        role: QueryFlow::Cluster::NodeRole::Ingester,
       ))
-      m_ing2 = Colonnade::Cluster::ClusterMembership.join(Colonnade::Cluster::ClusterConfig.new(
+      m_ing2 = QueryFlow::Cluster::ClusterMembership.join(QueryFlow::Cluster::ClusterConfig.new(
         node_id: "ing-2",
         cluster_id: "dist-hot-cold",
         gossip_listen_addr: "127.0.0.1:0",
         query_addr: "127.0.0.1:#{w_ing2.port}",
-        seeds: Colonnade::Cluster::SeedSource.static([m_coord.gossip_addr]),
+        seeds: QueryFlow::Cluster::SeedSource.static([m_coord.gossip_addr]),
         gossip_interval: 20.milliseconds,
-        role: Colonnade::Cluster::NodeRole::Ingester,
+        role: QueryFlow::Cluster::NodeRole::Ingester,
       ))
-      m_cold = Colonnade::Cluster::ClusterMembership.join(Colonnade::Cluster::ClusterConfig.new(
+      m_cold = QueryFlow::Cluster::ClusterMembership.join(QueryFlow::Cluster::ClusterConfig.new(
         node_id: "qw-cold",
         cluster_id: "dist-hot-cold",
         gossip_listen_addr: "127.0.0.1:0",
         query_addr: "127.0.0.1:#{w_cold.port}",
-        seeds: Colonnade::Cluster::SeedSource.static([m_coord.gossip_addr]),
+        seeds: QueryFlow::Cluster::SeedSource.static([m_coord.gossip_addr]),
         gossip_interval: 20.milliseconds,
-        role: Colonnade::Cluster::NodeRole::QueryWorker,
+        role: QueryFlow::Cluster::NodeRole::QueryWorker,
       ))
 
       begin
         80.times do
-          break if m_coord.live_peers_with_role(Colonnade::Cluster::NodeRole::Ingester).size == 2 &&
-                   m_coord.live_peers_with_role(Colonnade::Cluster::NodeRole::QueryWorker).size == 1
+          break if m_coord.live_peers_with_role(QueryFlow::Cluster::NodeRole::Ingester).size == 2 &&
+                   m_coord.live_peers_with_role(QueryFlow::Cluster::NodeRole::QueryWorker).size == 1
           sleep 10.milliseconds
         end
 
-        coord = Colonnade::Distributed::DistributedCoordinator.from_cluster(
+        coord = QueryFlow::Distributed::DistributedCoordinator.from_cluster(
           m_coord,
           execution_context: ctx,
           max_retries: 0,
@@ -585,7 +585,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
       ])
 
       # Worker 1 partitions
-      s1 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s1 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       t1_sales = s1.register_batches("sales", sales_schema, [Arrow::RecordBatch.new(sales_schema, [
         Arrow::Utf8ViewArray.from_values(["east", "west", "east", "south"], pool: pool),
         Arrow::Float64Array.from_values([10.0, 50.0, 30.0, 5.0], pool: pool),
@@ -609,7 +609,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
       ] of Arrow::ColumnArray)])
 
       # Worker 2 partitions
-      s2 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s2 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       t2_sales = s2.register_batches("sales", sales_schema, [Arrow::RecordBatch.new(sales_schema, [
         Arrow::Utf8ViewArray.from_values(["east", "north", "west"], pool: pool),
         Arrow::Float64Array.from_values([25.0, 100.0, 20.0], pool: pool),
@@ -633,21 +633,21 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
       ] of Arrow::ColumnArray)])
 
       # 2 Reduce workers (schema stubs only, no raw data)
-      s_r1 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      s_r2 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s_r1 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s_r2 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       [s_r1, s_r2].each do |rs|
-        rs.register_table("sales", Colonnade::Distributed::SchemaOnlyTable.new(sales_schema))
-        rs.register_table("resources", Colonnade::Distributed::SchemaOnlyTable.new(res_schema))
-        rs.register_table("shipments", Colonnade::Distributed::SchemaOnlyTable.new(ship_schema))
+        rs.register_table("sales", QueryFlow::Distributed::SchemaOnlyTable.new(sales_schema))
+        rs.register_table("resources", QueryFlow::Distributed::SchemaOnlyTable.new(res_schema))
+        rs.register_table("shipments", QueryFlow::Distributed::SchemaOnlyTable.new(ship_schema))
       end
 
-      w1 = Colonnade::Distributed::FlightWorkerNode.new("w1", s1, port: 0, exec_ctx: ctx)
-      w2 = Colonnade::Distributed::FlightWorkerNode.new("w2", s2, port: 0, exec_ctx: ctx)
-      r1 = Colonnade::Distributed::FlightWorkerNode.new("r1", s_r1, port: 0, exec_ctx: ctx)
-      r2 = Colonnade::Distributed::FlightWorkerNode.new("r2", s_r2, port: 0, exec_ctx: ctx)
+      w1 = QueryFlow::Distributed::FlightWorkerNode.new("w1", s1, port: 0, exec_ctx: ctx)
+      w2 = QueryFlow::Distributed::FlightWorkerNode.new("w2", s2, port: 0, exec_ctx: ctx)
+      r1 = QueryFlow::Distributed::FlightWorkerNode.new("r1", s_r1, port: 0, exec_ctx: ctx)
+      r2 = QueryFlow::Distributed::FlightWorkerNode.new("r2", s_r2, port: 0, exec_ctx: ctx)
       [w1, w2, r1, r2].each(&.start)
 
-      coord = Colonnade::Distributed::DistributedCoordinator.new(
+      coord = QueryFlow::Distributed::DistributedCoordinator.new(
         [w1.endpoint, w2.endpoint],
         execution_context: ctx,
         reduce_endpoints: [r1.endpoint, r2.endpoint],
@@ -660,7 +660,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           pool: pool,
         )
         begin
-          bcast_res.plan.stage_kind.should eq(Colonnade::Distributed::DistributedStageKind::BroadcastHashJoin)
+          bcast_res.plan.stage_kind.should eq(QueryFlow::Distributed::DistributedStageKind::BroadcastHashJoin)
           rows = [] of {Int64, String, String}
           bcast_res.batches.each do |b|
             oid = b["order_id"].as(Arrow::Int64Array)
@@ -687,7 +687,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           pool: pool,
         )
         begin
-          pjoin_res.plan.stage_kind.should eq(Colonnade::Distributed::DistributedStageKind::PartitionedHashJoin)
+          pjoin_res.plan.stage_kind.should eq(QueryFlow::Distributed::DistributedStageKind::PartitionedHashJoin)
           rows = [] of {Int64, String, String}
           pjoin_res.batches.each do |b|
             oid = b["order_id"].as(Arrow::Int64Array)
@@ -711,7 +711,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           pool: pool,
         )
         begin
-          rjoin_res.plan.stage_kind.should eq(Colonnade::Distributed::DistributedStageKind::PartitionedHashJoin)
+          rjoin_res.plan.stage_kind.should eq(QueryFlow::Distributed::DistributedStageKind::PartitionedHashJoin)
           rows = [] of {Int64, String, String?}
           rjoin_res.batches.each do |b|
             oid = b[0].as(Arrow::Int64Array)
@@ -732,11 +732,11 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         # 3b. Join predicates other than equality reach the workers for both strategies
         {
           "SELECT sales.order_id, resources.tier AS v FROM sales LEFT JOIN resources ON sales.region = resources.region AND resources.tier <> sales.region AND sales.order_id > 5 ORDER BY sales.order_id" => {
-            Colonnade::Distributed::DistributedStageKind::BroadcastHashJoin,
+            QueryFlow::Distributed::DistributedStageKind::BroadcastHashJoin,
             [{1_i64, nil}, {2_i64, nil}, {3_i64, nil}, {4_i64, nil}, {5_i64, nil}, {6_i64, "T1"}, {7_i64, "T2"}],
           },
           "SELECT sales.order_id, shipments.carrier AS v FROM sales LEFT JOIN shipments ON sales.order_id = shipments.order_id AND shipments.carrier > sales.region ORDER BY sales.order_id" => {
-            Colonnade::Distributed::DistributedStageKind::PartitionedHashJoin,
+            QueryFlow::Distributed::DistributedStageKind::PartitionedHashJoin,
             [{1_i64, nil}, {2_i64, nil}, {3_i64, nil}, {4_i64, nil}, {5_i64, "ups"}, {6_i64, nil}, {7_i64, nil}],
           },
         }.each do |filter_sql, (kind, expected_rows)|
@@ -761,7 +761,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           pool: pool,
         )
         begin
-          gsort_res.plan.stage_kind.should eq(Colonnade::Distributed::DistributedStageKind::GlobalSort)
+          gsort_res.plan.stage_kind.should eq(QueryFlow::Distributed::DistributedStageKind::GlobalSort)
           amts = [] of Float64
           gsort_res.batches.each do |b|
             a = b["amount"].as(Arrow::Float64Array)
@@ -778,7 +778,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           pool: pool,
         )
         begin
-          glim_res.plan.stage_kind.should eq(Colonnade::Distributed::DistributedStageKind::GlobalLimit)
+          glim_res.plan.stage_kind.should eq(QueryFlow::Distributed::DistributedStageKind::GlobalLimit)
           glim_res.row_count.should eq(3_i64)
         ensure
           glim_res.release
@@ -791,7 +791,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           use_hash_shuffle: true,
         )
         begin
-          pwin_res.plan.stage_kind.should eq(Colonnade::Distributed::DistributedStageKind::DistributedWindow)
+          pwin_res.plan.stage_kind.should eq(QueryFlow::Distributed::DistributedStageKind::DistributedWindow)
           pwin_res.plan.hash_key_columns.should_not be_empty
           rows = [] of {String, Float64, Int64}
           pwin_res.batches.each do |b|
@@ -819,7 +819,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           pool: pool,
         )
         begin
-          gwin_res.plan.stage_kind.should eq(Colonnade::Distributed::DistributedStageKind::DistributedWindow)
+          gwin_res.plan.stage_kind.should eq(QueryFlow::Distributed::DistributedStageKind::DistributedWindow)
           gwin_res.plan.hash_key_columns.should be_empty
           running = [] of Float64
           gwin_res.batches.each do |b|
@@ -842,7 +842,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         ].each do |sql, expected|
           set_res = coord.execute_distributed_query(sql, pool: pool)
           begin
-            set_res.plan.stage_kind.should eq(Colonnade::Distributed::DistributedStageKind::DistributedSetOp)
+            set_res.plan.stage_kind.should eq(QueryFlow::Distributed::DistributedStageKind::DistributedSetOp)
             tags = [] of String
             set_res.batches.each do |b|
               arr = b["tag"].as(Arrow::Utf8ViewArray)
@@ -857,7 +857,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         # Verify pure filter+projection is still ScanOnly, and all worker stages cleaned up!
         scan_res = coord.execute_distributed_query("SELECT region, amount FROM sales WHERE amount > 40.0", pool: pool)
         begin
-          scan_res.plan.stage_kind.should eq(Colonnade::Distributed::DistributedStageKind::ScanOnly)
+          scan_res.plan.stage_kind.should eq(QueryFlow::Distributed::DistributedStageKind::ScanOnly)
           scan_res.row_count.should eq(2_i64)
         ensure
           scan_res.release
@@ -883,9 +883,9 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
       all_files = (0...12).map { |i| "s3://bucket/cold/part-#{i.to_s.rjust(4, '0')}.parquet" }
 
       # Build 3 QueryWorkers that ALL see the same 12-file shared cold catalog
-      cold_tables = [] of Colonnade::Distributed::ShardedColdTable
+      cold_tables = [] of QueryFlow::Distributed::ShardedColdTable
       workers = (1..3).map do |w_idx|
-        s = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+        s = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
         file_map = {} of String => Array(Arrow::RecordBatch)
         all_files.each_with_index do |path, f_idx|
           reg = f_idx.even? ? "east" : "west"
@@ -895,22 +895,22 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
             Arrow::Float64Array.from_values([amt], pool: pool),
           ] of Arrow::ColumnArray)]
         end
-        ct = Colonnade::Distributed::ShardedColdTable.new(schema, file_map)
+        ct = QueryFlow::Distributed::ShardedColdTable.new(schema, file_map)
         cold_tables << ct
         s.register_table("cold_events", ct)
-        Colonnade::Distributed::FlightWorkerNode.new("qw-#{w_idx}", s, port: 0, exec_ctx: ctx, role: Colonnade::Cluster::NodeRole::QueryWorker)
+        QueryFlow::Distributed::FlightWorkerNode.new("qw-#{w_idx}", s, port: 0, exec_ctx: ctx, role: QueryFlow::Cluster::NodeRole::QueryWorker)
       end
       workers.each(&.start)
 
-      coord = Colonnade::Distributed::DistributedCoordinator.new(
-        endpoints: [] of Colonnade::Distributed::WorkerEndpoint,
+      coord = QueryFlow::Distributed::DistributedCoordinator.new(
+        endpoints: [] of QueryFlow::Distributed::WorkerEndpoint,
         cold_endpoints: workers.map(&.endpoint),
         execution_context: ctx,
       )
 
       begin
         # 1. Verify assign_cold_splits produces deterministic, disjoint subsets covering all 12 files
-        [Colonnade::Distributed::SplitAssignmentStrategy::ConsistentHash, Colonnade::Distributed::SplitAssignmentStrategy::RoundRobin].each do |strat|
+        [QueryFlow::Distributed::SplitAssignmentStrategy::ConsistentHash, QueryFlow::Distributed::SplitAssignmentStrategy::RoundRobin].each do |strat|
           splits = coord.assign_cold_splits(all_files, workers.map(&.endpoint), strategy: strat)
           splits.should eq(coord.assign_cold_splits(all_files, workers.map(&.endpoint), strategy: strat))
           flat = splits.values.flatten
@@ -969,8 +969,8 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
   it "spills large hash-shuffle partitions to disk via DiskManager + ColumnarSpillCodec and cleans up spill files on stage clear & TTL eviction" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("dist-spill-spec", maximum: 4)
-      dm1 = Colonnade::DiskManager.new
-      dm2 = Colonnade::DiskManager.new
+      dm1 = QueryFlow::DiskManager.new
+      dm2 = QueryFlow::DiskManager.new
 
       begin
         schema = Arrow::Schema.new([
@@ -979,7 +979,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         ])
 
         # Build multiple batches per worker so shuffle buffers exceed the tiny 256-byte budget!
-        s1 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+        s1 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
         b1s = (0...5).map do |i|
           Arrow::RecordBatch.new(schema, [
             Arrow::Utf8ViewArray.from_values(["east", "west", "north", "south"], pool: pool),
@@ -988,7 +988,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         end
         t1 = s1.register_batches("sales", schema, b1s)
 
-        s2 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+        s2 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
         b2s = (0...5).map do |i|
           Arrow::RecordBatch.new(schema, [
             Arrow::Utf8ViewArray.from_values(["east", "west", "north", "south"], pool: pool),
@@ -998,23 +998,23 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         t2 = s2.register_batches("sales", schema, b2s)
 
         # Tiny shuffle_memory_budget (256 bytes) forces disk spill!
-        w1 = Colonnade::Distributed::FlightWorkerNode.new(
+        w1 = QueryFlow::Distributed::FlightWorkerNode.new(
           "spill-w1", s1, port: 0, exec_ctx: ctx,
           stage_ttl: 60.milliseconds, reap_interval: 20.milliseconds,
           disk_manager: dm1, shuffle_memory_budget: 256_i64,
         )
-        w2 = Colonnade::Distributed::FlightWorkerNode.new(
+        w2 = QueryFlow::Distributed::FlightWorkerNode.new(
           "spill-w2", s2, port: 0, exec_ctx: ctx,
           stage_ttl: 60.milliseconds, reap_interval: 20.milliseconds,
           disk_manager: dm2, shuffle_memory_budget: 256_i64,
         )
         [w1, w2].each(&.start)
 
-        coord = Colonnade::Distributed::DistributedCoordinator.new([w1.endpoint, w2.endpoint], execution_context: ctx)
+        coord = QueryFlow::Distributed::DistributedCoordinator.new([w1.endpoint, w2.endpoint], execution_context: ctx)
         begin
           # 1. Execute hash-repartitioned shuffle stage across 2 partitions with spilling enabled
-          plan_sess = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-          plan_sess.register_table("sales", Colonnade::Distributed::SchemaOnlyTable.new(schema))
+          plan_sess = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+          plan_sess.register_table("sales", QueryFlow::Distributed::SchemaOnlyTable.new(schema))
           parts = coord.execute_shuffle_stage(
             num_partitions: 2,
             pool: pool,
@@ -1057,7 +1057,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           dm2.active_spill_files.should eq(0_i64)
 
           # 2. Verify orphan spilled shuffle stage is cleaned up automatically on TTL eviction!
-          orphan = Colonnade::Distributed::StageRequest.new(
+          orphan = QueryFlow::Distributed::StageRequest.new(
             stage_id: "orphan-spilled",
             sql: "SELECT region, amount FROM sales",
             num_partitions: 2,
@@ -1091,14 +1091,14 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
       base_ns = 1_700_000_000_000_000_000_i64 - (1_700_000_000_000_000_000_i64 % hour_ns)
 
       # 1. Unit-check TimeRangeSplitter alignment (aligned & unaligned boundaries)
-      aligned_wins = Colonnade::Distributed::TimeRangeSplitter.split(base_ns, base_ns + 3_i64 * hour_ns, 1.hour)
+      aligned_wins = QueryFlow::Distributed::TimeRangeSplitter.split(base_ns, base_ns + 3_i64 * hour_ns, 1.hour)
       aligned_wins.size.should eq(3)
       aligned_wins.all?(&.aligned?).should be_true
       aligned_wins[0].start_ns.should eq(base_ns)
       aligned_wins[0].end_ns.should eq(base_ns + hour_ns)
       aligned_wins[2].end_ns.should eq(base_ns + 3_i64 * hour_ns)
 
-      unaligned_wins = Colonnade::Distributed::TimeRangeSplitter.split(base_ns + 15.minutes.total_nanoseconds.to_i64, base_ns + 2_i64 * hour_ns + 30.minutes.total_nanoseconds.to_i64, 1.hour)
+      unaligned_wins = QueryFlow::Distributed::TimeRangeSplitter.split(base_ns + 15.minutes.total_nanoseconds.to_i64, base_ns + 2_i64 * hour_ns + 30.minutes.total_nanoseconds.to_i64, 1.hour)
       unaligned_wins.size.should eq(3)
       unaligned_wins[0].aligned?.should be_false
       unaligned_wins[1].aligned?.should be_true # interior aligned bucket [base+1h, base+2h)
@@ -1109,17 +1109,17 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
       ])
       # Each 64-row Int64 batch is 512 bytes; max_bytes = 1100 holds at most 2 entries!
-      lru = Colonnade::Distributed::QueryResultCache.new(max_bytes: 1100_i64, cache_safety_lag: 5.minutes)
+      lru = QueryFlow::Distributed::QueryResultCache.new(max_bytes: 1100_i64, cache_safety_lag: 5.minutes)
       now_ns = base_ns + 4_i64 * hour_ns
       begin
         b_a = Arrow::RecordBatch.new(lru_schema, [Arrow::Int64Array.from_values(Array(Int64).new(64, 1_i64), pool: pool)] of Arrow::ColumnArray)
         b_b = Arrow::RecordBatch.new(lru_schema, [Arrow::Int64Array.from_values(Array(Int64).new(64, 2_i64), pool: pool)] of Arrow::ColumnArray)
         b_c = Arrow::RecordBatch.new(lru_schema, [Arrow::Int64Array.from_values(Array(Int64).new(64, 3_i64), pool: pool)] of Arrow::ColumnArray)
         begin
-          k1 = Colonnade::Distributed::QueryCacheKey.new("t1", 100_u64, base_ns, base_ns + hour_ns)
-          k2 = Colonnade::Distributed::QueryCacheKey.new("t1", 100_u64, base_ns + hour_ns, base_ns + 2_i64 * hour_ns)
-          k3 = Colonnade::Distributed::QueryCacheKey.new("t1", 100_u64, base_ns + 2_i64 * hour_ns, base_ns + 3_i64 * hour_ns)
-          k_recent = Colonnade::Distributed::QueryCacheKey.new("t1", 100_u64, base_ns + 3_i64 * hour_ns, now_ns)
+          k1 = QueryFlow::Distributed::QueryCacheKey.new("t1", 100_u64, base_ns, base_ns + hour_ns)
+          k2 = QueryFlow::Distributed::QueryCacheKey.new("t1", 100_u64, base_ns + hour_ns, base_ns + 2_i64 * hour_ns)
+          k3 = QueryFlow::Distributed::QueryCacheKey.new("t1", 100_u64, base_ns + 2_i64 * hour_ns, base_ns + 3_i64 * hour_ns)
+          k_recent = QueryFlow::Distributed::QueryCacheKey.new("t1", 100_u64, base_ns + 3_i64 * hour_ns, now_ns)
 
           # Recent bucket within cache_safety_lag MUST NOT be cached!
           lru.put(k_recent, lru_schema, [b_a], now_ns: now_ns).should be_false
@@ -1162,7 +1162,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
       #   h1 [base+1h, base+2h): east=30 (w1), east=40 (w2)  [historical -> cached]
       #   h2 [base+2h, base+3h): west=50 (w1), east=60 (w2)  [historical -> cached]
       #   h3 [base+3h, base+4h): east=70 (w1), west=80 (w2)  [recent within safety_lag -> NOT cached]
-      s1 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s1 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       t1 = s1.register_batches("events", ev_schema, [Arrow::RecordBatch.new(ev_schema, [
         Arrow::Int64Array.from_values([
           base_ns + 100_i64,
@@ -1174,7 +1174,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         Arrow::Float64Array.from_values([10.0, 30.0, 50.0, 70.0], pool: pool),
       ] of Arrow::ColumnArray)])
 
-      s2 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s2 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       t2 = s2.register_batches("events", ev_schema, [Arrow::RecordBatch.new(ev_schema, [
         Arrow::Int64Array.from_values([
           base_ns + 200_i64,
@@ -1186,12 +1186,12 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         Arrow::Float64Array.from_values([20.0, 40.0, 60.0, 80.0], pool: pool),
       ] of Arrow::ColumnArray)])
 
-      w1 = Colonnade::Distributed::FlightWorkerNode.new("fe-w1", s1, port: 0, exec_ctx: ctx)
-      w2 = Colonnade::Distributed::FlightWorkerNode.new("fe-w2", s2, port: 0, exec_ctx: ctx)
+      w1 = QueryFlow::Distributed::FlightWorkerNode.new("fe-w1", s1, port: 0, exec_ctx: ctx)
+      w2 = QueryFlow::Distributed::FlightWorkerNode.new("fe-w2", s2, port: 0, exec_ctx: ctx)
       [w1, w2].each(&.start)
 
-      coord = Colonnade::Distributed::DistributedCoordinator.new([w1.endpoint, w2.endpoint], execution_context: ctx)
-      frontend = Colonnade::Distributed::QueryFrontend.new(
+      coord = QueryFlow::Distributed::DistributedCoordinator.new([w1.endpoint, w2.endpoint], execution_context: ctx)
+      frontend = QueryFlow::Distributed::QueryFrontend.new(
         coord,
         split_interval: 1.hour,
         max_parallel_splits: 4,
@@ -1285,10 +1285,10 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
       now_ns = base_ns + 10_i64 * hour_ns # all 3 hours are historical/cacheable
 
       # 1. QueryCacheKey includes time_column and include_cold; invalidate_tenant releases deterministically
-      k_a1 = Colonnade::Distributed::QueryCacheKey.new("tenant-a", 123_u64, base_ns, base_ns + hour_ns, time_column: "ts", include_cold: false)
-      k_a2 = Colonnade::Distributed::QueryCacheKey.new("tenant-a", 123_u64, base_ns, base_ns + hour_ns, time_column: "ingest_ts", include_cold: false)
-      k_a3 = Colonnade::Distributed::QueryCacheKey.new("tenant-a", 123_u64, base_ns, base_ns + hour_ns, time_column: "ts", include_cold: true)
-      k_b1 = Colonnade::Distributed::QueryCacheKey.new("tenant-b", 123_u64, base_ns, base_ns + hour_ns, time_column: "ts", include_cold: false)
+      k_a1 = QueryFlow::Distributed::QueryCacheKey.new("tenant-a", 123_u64, base_ns, base_ns + hour_ns, time_column: "ts", include_cold: false)
+      k_a2 = QueryFlow::Distributed::QueryCacheKey.new("tenant-a", 123_u64, base_ns, base_ns + hour_ns, time_column: "ingest_ts", include_cold: false)
+      k_a3 = QueryFlow::Distributed::QueryCacheKey.new("tenant-a", 123_u64, base_ns, base_ns + hour_ns, time_column: "ts", include_cold: true)
+      k_b1 = QueryFlow::Distributed::QueryCacheKey.new("tenant-b", 123_u64, base_ns, base_ns + hour_ns, time_column: "ts", include_cold: false)
       k_a1.should_not eq(k_a2)
       k_a1.should_not eq(k_a3)
       k_a2.should_not eq(k_a3)
@@ -1296,7 +1296,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
       c_schema = Arrow::Schema.new([
         Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
       ])
-      cache = Colonnade::Distributed::QueryResultCache.new(max_bytes: 1_048_576_i64, cache_safety_lag: 5.minutes)
+      cache = QueryFlow::Distributed::QueryResultCache.new(max_bytes: 1_048_576_i64, cache_safety_lag: 5.minutes)
       begin
         b1 = Arrow::RecordBatch.new(c_schema, [Arrow::Int64Array.from_values([1_i64], pool: pool)] of Arrow::ColumnArray)
         b2 = Arrow::RecordBatch.new(c_schema, [Arrow::Int64Array.from_values([2_i64], pool: pool)] of Arrow::ColumnArray)
@@ -1340,7 +1340,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         Arrow::Field.new("tag", Arrow::DataType.utf8_view, nullable: false),
       ])
 
-      s1 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s1 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       t1 = s1.register_batches("events", ev_schema, [Arrow::RecordBatch.new(ev_schema, [
         Arrow::Int64Array.from_values([base_ns + 100_i64, base_ns + hour_ns + 100_i64, base_ns + 2_i64 * hour_ns + 100_i64], pool: pool),
         Arrow::Int64Array.from_values([base_ns + 100_i64, base_ns + 100_i64, base_ns + 100_i64], pool: pool),
@@ -1356,7 +1356,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         Arrow::Utf8ViewArray.from_values(["alpha"], pool: pool),
       ] of Arrow::ColumnArray)])
 
-      s2 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s2 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       t2 = s2.register_batches("events", ev_schema, [Arrow::RecordBatch.new(ev_schema, [
         Arrow::Int64Array.from_values([base_ns + 200_i64, base_ns + hour_ns + 200_i64, base_ns + 2_i64 * hour_ns + 200_i64], pool: pool),
         Arrow::Int64Array.from_values([base_ns + 200_i64, base_ns + 200_i64, base_ns + 200_i64], pool: pool),
@@ -1372,7 +1372,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         Arrow::Utf8ViewArray.from_values(["delta"], pool: pool),
       ] of Arrow::ColumnArray)])
 
-      s_cold = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s_cold = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       t_cold = s_cold.register_batches("events", ev_schema, [Arrow::RecordBatch.new(ev_schema, [
         Arrow::Int64Array.from_values([base_ns + 300_i64], pool: pool),
         Arrow::Int64Array.from_values([base_ns + 300_i64], pool: pool),
@@ -1380,17 +1380,17 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         Arrow::Float64Array.from_values([1000.0], pool: pool),
       ] of Arrow::ColumnArray)])
 
-      w1 = Colonnade::Distributed::FlightWorkerNode.new("rg3-fe-1", s1, port: 0, exec_ctx: ctx, role: Colonnade::Cluster::NodeRole::Ingester)
-      w2 = Colonnade::Distributed::FlightWorkerNode.new("rg3-fe-2", s2, port: 0, exec_ctx: ctx, role: Colonnade::Cluster::NodeRole::Ingester)
-      wc = Colonnade::Distributed::FlightWorkerNode.new("rg3-fe-cold", s_cold, port: 0, exec_ctx: ctx, role: Colonnade::Cluster::NodeRole::QueryWorker)
+      w1 = QueryFlow::Distributed::FlightWorkerNode.new("rg3-fe-1", s1, port: 0, exec_ctx: ctx, role: QueryFlow::Cluster::NodeRole::Ingester)
+      w2 = QueryFlow::Distributed::FlightWorkerNode.new("rg3-fe-2", s2, port: 0, exec_ctx: ctx, role: QueryFlow::Cluster::NodeRole::Ingester)
+      wc = QueryFlow::Distributed::FlightWorkerNode.new("rg3-fe-cold", s_cold, port: 0, exec_ctx: ctx, role: QueryFlow::Cluster::NodeRole::QueryWorker)
       [w1, w2, wc].each(&.start)
 
-      coord = Colonnade::Distributed::DistributedCoordinator.new(
+      coord = QueryFlow::Distributed::DistributedCoordinator.new(
         [w1.endpoint, w2.endpoint],
         cold_endpoints: [wc.endpoint],
         execution_context: ctx,
       )
-      frontend = Colonnade::Distributed::QueryFrontend.new(
+      frontend = QueryFlow::Distributed::QueryFrontend.new(
         coord,
         split_interval: 1.hour,
         max_parallel_splits: 4,
@@ -1467,8 +1467,8 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           )
         end
         # Cached partial batches MUST still be valid (refcount == 1, NOT freed by a duplicate release!)
-        bad_hash = Colonnade::Distributed::QueryFrontend.normalize_query_hash(bad_sql)
-        bad_key = Colonnade::Distributed::QueryCacheKey.new("uaf-tenant", bad_hash, base_ns, base_ns + hour_ns, time_column: "ts", include_cold: false)
+        bad_hash = QueryFlow::Distributed::QueryFrontend.normalize_query_hash(bad_sql)
+        bad_key = QueryFlow::Distributed::QueryCacheKey.new("uaf-tenant", bad_hash, base_ns, base_ns + hour_ns, time_column: "ts", include_cold: false)
         cached_partial = frontend.cache.get(bad_key).not_nil!
         cached_partial[1].sum(&.row_count).should be > 0
         cached_partial[1].each(&.release)
@@ -1540,7 +1540,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
       ])
 
-      s1 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s1 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       t_sales = s1.register_batches("sales", sales_schema, [Arrow::RecordBatch.new(sales_schema, [
         Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
         Arrow::Float64Array.from_values([10.0, 25.0], pool: pool),
@@ -1550,7 +1550,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         Arrow::Utf8ViewArray.from_values(["auth", "billing"], pool: pool),
       ] of Arrow::ColumnArray)])
 
-      worker = Colonnade::Distributed::FlightWorkerNode.new("bcast-w1", s1, port: 0, exec_ctx: ctx)
+      worker = QueryFlow::Distributed::FlightWorkerNode.new("bcast-w1", s1, port: 0, exec_ctx: ctx)
       worker.start
 
       # Transparent TCP proxy that drops connection #1 mid-DoPut to force FlightClientPool reconnect retry!
@@ -1613,8 +1613,8 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         end
       end
 
-      proxy_ep = Colonnade::Distributed::WorkerEndpoint.new("bcast-w1", "127.0.0.1", proxy_port)
-      coord = Colonnade::Distributed::DistributedCoordinator.new([proxy_ep], execution_context: ctx)
+      proxy_ep = QueryFlow::Distributed::WorkerEndpoint.new("bcast-w1", "127.0.0.1", proxy_port)
+      coord = QueryFlow::Distributed::DistributedCoordinator.new([proxy_ep], execution_context: ctx)
       begin
         res = coord.execute_distributed_query(
           "SELECT r.service, s.amount FROM sales s JOIN resources r ON s.res_id = r.res_id ORDER BY r.service ASC",
@@ -1622,7 +1622,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         )
         begin
           doput_dropped.get.should be_true
-          res.plan.stage_kind.should eq(Colonnade::Distributed::DistributedStageKind::BroadcastHashJoin)
+          res.plan.stage_kind.should eq(QueryFlow::Distributed::DistributedStageKind::BroadcastHashJoin)
           res.row_count.should eq(2_i64)
           res.batches[0]["service"].as(Arrow::Utf8ViewArray).to_a.should eq(["auth", "billing"])
           res.batches[0]["amount"].as(Arrow::Float64Array).to_a.should eq([10.0, 25.0])
@@ -1659,7 +1659,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         Arrow::Field.new("vc", Arrow::DataType.int64, nullable: false),
       ])
 
-      s1 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s1 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       ta1 = s1.register_batches("tbl_a", a_schema, [Arrow::RecordBatch.new(a_schema, [
         Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
         Arrow::Int64Array.from_values([100_i64, 500_i64], pool: pool),
@@ -1675,7 +1675,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         Arrow::Int64Array.from_values([1000_i64], pool: pool),
       ] of Arrow::ColumnArray)])
 
-      s2 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s2 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       ta2 = s2.register_batches("tbl_a", a_schema, [Arrow::RecordBatch.new(a_schema, [
         Arrow::Int64Array.from_values([1_i64], pool: pool),
         Arrow::Int64Array.from_values([105_i64], pool: pool),
@@ -1691,11 +1691,11 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         Arrow::Int64Array.from_values([2000_i64], pool: pool),
       ] of Arrow::ColumnArray)])
 
-      w1 = Colonnade::Distributed::FlightWorkerNode.new("pl-w1", s1, port: 0, exec_ctx: ctx)
-      w2 = Colonnade::Distributed::FlightWorkerNode.new("pl-w2", s2, port: 0, exec_ctx: ctx)
+      w1 = QueryFlow::Distributed::FlightWorkerNode.new("pl-w1", s1, port: 0, exec_ctx: ctx)
+      w2 = QueryFlow::Distributed::FlightWorkerNode.new("pl-w2", s2, port: 0, exec_ctx: ctx)
       [w1, w2].each(&.start)
 
-      coord = Colonnade::Distributed::DistributedCoordinator.new([w1.endpoint, w2.endpoint], execution_context: ctx)
+      coord = QueryFlow::Distributed::DistributedCoordinator.new([w1.endpoint, w2.endpoint], execution_context: ctx)
       begin
         # 1. Nested 3-way join: find_join_split must NOT treat non-pushable inner Join as a single pushable leaf;
         # fallback must compute exact cross-worker 3-way join!
@@ -1704,7 +1704,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           pool: pool,
         )
         begin
-          j3_res.plan.stage_kind.should eq(Colonnade::Distributed::DistributedStageKind::ScanOnly)
+          j3_res.plan.stage_kind.should eq(QueryFlow::Distributed::DistributedStageKind::ScanOnly)
           j3_res.row_count.should eq(3_i64)
           j3_res.batches[0]["va"].as(Arrow::Int64Array).to_a.should eq([10_i64, 20_i64, 30_i64])
           j3_res.batches[0]["vb"].as(Arrow::Int64Array).to_a.should eq([100_i64, 200_i64, 100_i64])
@@ -1719,7 +1719,7 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
           pool: pool,
         )
         begin
-          nested_win_res.plan.worker_plan.is_a?(Colonnade::Plan::Window).should be_false
+          nested_win_res.plan.worker_plan.is_a?(QueryFlow::Plan::Window).should be_false
           rns = nested_win_res.batches[0]["rn"].as(Arrow::Int64Array).to_a
           rn2s = nested_win_res.batches[0]["rn2"].as(Arrow::Int64Array).to_a
           rns.should eq([1_i64, 2_i64, 3_i64])
@@ -1731,13 +1731,13 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
         # 3. StageMode::PartitionedJoin preserves join.interval (SymmetricHashJoinExec)!
         # k=1: left ts=100,105 vs right ts=102 -> diff -2, +3 (inside [-10, 10] -> 2 matches!)
         # k=2: left ts=500 vs right ts=100 -> diff +400 (OUTSIDE [-10, 10] -> 0 matches!)
-        iv_scan_a = Colonnade::Plan::TableScan.new("tbl_a", Colonnade::Distributed::SchemaOnlyTable.new(a_schema))
-        iv_scan_b = Colonnade::Plan::TableScan.new("tbl_b", Colonnade::Distributed::SchemaOnlyTable.new(b_schema))
-        iv_bound = Colonnade::IntervalBound.new("ts", "ts", -10_i64, 10_i64)
-        iv_join = Colonnade::Plan::Join.new(iv_scan_a, iv_scan_b, [{"k", "k"}], Colonnade::JoinType::Inner, interval: iv_bound)
+        iv_scan_a = QueryFlow::Plan::TableScan.new("tbl_a", QueryFlow::Distributed::SchemaOnlyTable.new(a_schema))
+        iv_scan_b = QueryFlow::Plan::TableScan.new("tbl_b", QueryFlow::Distributed::SchemaOnlyTable.new(b_schema))
+        iv_bound = QueryFlow::IntervalBound.new("ts", "ts", -10_i64, 10_i64)
+        iv_join = QueryFlow::Plan::Join.new(iv_scan_a, iv_scan_b, [{"k", "k"}], QueryFlow::JoinType::Inner, interval: iv_bound)
         iv_res = coord.execute_distributed_query(iv_join, pool: pool)
         begin
-          iv_res.plan.stage_kind.should eq(Colonnade::Distributed::DistributedStageKind::PartitionedHashJoin)
+          iv_res.plan.stage_kind.should eq(QueryFlow::Distributed::DistributedStageKind::PartitionedHashJoin)
           iv_res.row_count.should eq(2_i64)
           vas = [] of Int64
           iv_res.batches.each do |b|
@@ -1765,29 +1765,29 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
       ])
 
       # 1. AssignedFilesContext distinguishes nil (unrestricted) vs empty Set/Array (0 files!)
-      Colonnade::Distributed::AssignedFilesContext.with_files(nil.as(Array(String)?)) do
-        Colonnade::Distributed::AssignedFilesContext.current.should be_nil
+      QueryFlow::Distributed::AssignedFilesContext.with_files(nil.as(Array(String)?)) do
+        QueryFlow::Distributed::AssignedFilesContext.current.should be_nil
       end
-      Colonnade::Distributed::AssignedFilesContext.with_files(Set(String).new) do
-        Colonnade::Distributed::AssignedFilesContext.current.should eq([] of String)
+      QueryFlow::Distributed::AssignedFilesContext.with_files(Set(String).new) do
+        QueryFlow::Distributed::AssignedFilesContext.current.should eq([] of String)
       end
 
       # 2. StageRequest preserves explicit empty assigned_files over protobuf!
-      unrestricted_req = Colonnade::Distributed::StageRequest.from_proto(
-        Colonnade::Distributed::StageRequest.new(stage_id: "s-unr", sql: "SELECT 1").to_proto
+      unrestricted_req = QueryFlow::Distributed::StageRequest.from_proto(
+        QueryFlow::Distributed::StageRequest.new(stage_id: "s-unr", sql: "SELECT 1").to_proto
       )
       unrestricted_req.has_assigned_files?.should be_false
       unrestricted_req.effective_assigned_files.should be_nil
 
-      empty_split_req = Colonnade::Distributed::StageRequest.from_proto(
-        Colonnade::Distributed::StageRequest.new(stage_id: "s-emp", sql: "SELECT 1").with_assigned_files([] of String).to_proto
+      empty_split_req = QueryFlow::Distributed::StageRequest.from_proto(
+        QueryFlow::Distributed::StageRequest.new(stage_id: "s-emp", sql: "SELECT 1").with_assigned_files([] of String).to_proto
       )
       empty_split_req.has_assigned_files?.should be_true
       empty_split_req.effective_assigned_files.should eq([] of String)
 
       # 3. Cluster with 2 hot+cold (NodeRole::All) workers + 1 cold QueryWorker, all mounting the same 4 cold files!
       all_files = ["f0.parquet", "f1.parquet", "f2.parquet", "f3.parquet"]
-      cold_tables = [] of Colonnade::Distributed::ShardedColdTable
+      cold_tables = [] of QueryFlow::Distributed::ShardedColdTable
 
       make_cold_table = -> do
         fm = {} of String => Array(Arrow::RecordBatch)
@@ -1797,24 +1797,24 @@ describe "Colonnade Distributed Execution (Mini-Ballista over Arrow Flight + Sub
             Arrow::Float64Array.from_values([(idx + 1).to_f64 * 10.0], pool: pool),
           ] of Arrow::ColumnArray)]
         end
-        ct = Colonnade::Distributed::ShardedColdTable.new(schema, fm)
+        ct = QueryFlow::Distributed::ShardedColdTable.new(schema, fm)
         cold_tables << ct
         ct
       end
 
-      s_hot = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s_hot = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       s_hot.register_table("cold_tbl", make_cold_table.call)
-      s_c1 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s_c1 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       s_c1.register_table("cold_tbl", make_cold_table.call)
-      s_c2 = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      s_c2 = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       s_c2.register_table("cold_tbl", make_cold_table.call)
 
-      w_hot = Colonnade::Distributed::FlightWorkerNode.new("hot-1", s_hot, port: 0, exec_ctx: ctx, role: Colonnade::Cluster::NodeRole::Ingester)
-      w_c1 = Colonnade::Distributed::FlightWorkerNode.new("cold-1", s_c1, port: 0, exec_ctx: ctx, role: Colonnade::Cluster::NodeRole::QueryWorker)
-      w_c2 = Colonnade::Distributed::FlightWorkerNode.new("cold-2", s_c2, port: 0, exec_ctx: ctx, role: Colonnade::Cluster::NodeRole::QueryWorker)
+      w_hot = QueryFlow::Distributed::FlightWorkerNode.new("hot-1", s_hot, port: 0, exec_ctx: ctx, role: QueryFlow::Cluster::NodeRole::Ingester)
+      w_c1 = QueryFlow::Distributed::FlightWorkerNode.new("cold-1", s_c1, port: 0, exec_ctx: ctx, role: QueryFlow::Cluster::NodeRole::QueryWorker)
+      w_c2 = QueryFlow::Distributed::FlightWorkerNode.new("cold-2", s_c2, port: 0, exec_ctx: ctx, role: QueryFlow::Cluster::NodeRole::QueryWorker)
       [w_hot, w_c1, w_c2].each(&.start)
 
-      coord = Colonnade::Distributed::DistributedCoordinator.new(
+      coord = QueryFlow::Distributed::DistributedCoordinator.new(
         [w_hot.endpoint],
         cold_endpoints: [w_c1.endpoint, w_c2.endpoint],
         execution_context: ctx,

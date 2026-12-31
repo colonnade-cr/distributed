@@ -1,11 +1,11 @@
-name: colonnade-distributed
+name: queryflow-distributed
 version: 0.1.0
 
 authors:
   - Stephen Belanger
 
 description: |
-  Multi-stage distributed query engine over Apache Arrow Flight, Substrait, and Cluster gossip for Colonnade.
+  Multi-stage distributed query engine over Apache Arrow Flight, Substrait, and Cluster gossip for QueryFlow.
 
 crystal: '>= 1.22.0'
 license: MIT
@@ -14,9 +14,9 @@ dependencies:
   arrow-flight:
     github: arrow-cr/arrow-flight
     version: ~> 1.0.0
-  colonnade-substrait:
-    github: colonnade-cr/substrait
+  queryflow-substrait:
+    github: queryflow-cr/substrait
     branch: main
-  colonnade-cluster:
-    github: colonnade-cr/cluster
+  queryflow-cluster:
+    github: queryflow-cr/cluster
     branch: main

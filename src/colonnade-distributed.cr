@@ -1,6 +1,0 @@
-require "arrow-flight"
-require "colonnade-substrait"
-require "colonnade-cluster"
-require "./colonnade/distributed/planner"
-require "./colonnade/distributed/distributed"
-require "./colonnade/distributed/query_frontend"

@@ -2,12 +2,12 @@ require "sync"
 require "wait_group"
 require "./distributed"
 
-module Colonnade
+module QueryFlow
   module Distributed
     # A single half-open time sub-window `[start_ns, end_ns)` produced by `TimeRangeSplitter`.
     #
     # ```
-    # win = Colonnade::Distributed::TimeWindow.new(0_i64, 3_600_000_000_000_i64)
+    # win = QueryFlow::Distributed::TimeWindow.new(0_i64, 3_600_000_000_000_i64)
     # win.immutable?(now_ns: 7_200_000_000_000_i64, safety_lag_ns: 300_000_000_000_i64) # => true
     # ```
     struct TimeWindow
@@ -36,7 +36,7 @@ module Colonnade
     # identical cache keys across overlapping queries and execute in parallel.
     #
     # ```
-    # windows = Colonnade::Distributed::TimeRangeSplitter.split(
+    # windows = QueryFlow::Distributed::TimeRangeSplitter.split(
     #   start_ns: 0_i64,
     #   end_ns: 7_200_000_000_000_i64,
     #   split_interval: 1.hour,
@@ -80,8 +80,8 @@ module Colonnade
     # time column name, and cold-tier inclusion into a pre-hashed value type.
     #
     # ```
-    # hash = Colonnade::Distributed::QueryFrontend.normalize_query_hash("SELECT COUNT(*) FROM logs")
-    # key = Colonnade::Distributed::QueryCacheKey.new("tenant-a", hash, 0_i64, 3_600_000_000_000_i64)
+    # hash = QueryFlow::Distributed::QueryFrontend.normalize_query_hash("SELECT COUNT(*) FROM logs")
+    # key = QueryFlow::Distributed::QueryCacheKey.new("tenant-a", hash, 0_i64, 3_600_000_000_000_i64)
     # ```
     struct QueryCacheKey
       # Tenant identifier isolating cached query results across tenants.
@@ -153,7 +153,7 @@ module Colonnade
     # ownership and hit/miss/eviction metrics.
     #
     # ```
-    # cache = Colonnade::Distributed::QueryResultCache.new(
+    # cache = QueryFlow::Distributed::QueryResultCache.new(
     #   max_bytes: 64_i64 * 1024 * 1024,
     #   cache_safety_lag: 5.minutes,
     # )
@@ -474,7 +474,7 @@ module Colonnade
     # `DistributedCoordinator` with exact multi-window result merging.
     #
     # ```
-    # frontend = Colonnade::Distributed::QueryFrontend.new(
+    # frontend = QueryFlow::Distributed::QueryFrontend.new(
     #   coordinator,
     #   split_interval: 1.hour,
     #   max_parallel_splits: 4,

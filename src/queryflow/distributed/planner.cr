@@ -1,7 +1,7 @@
-require "colonnade-engine"
-require "colonnade-substrait"
+require "queryflow-engine"
+require "queryflow-substrait"
 
-module Colonnade
+module QueryFlow
   module Distributed
     # Classification of the multi-stage execution strategy chosen by `DistributedPlanner`.
     enum DistributedStageKind
@@ -19,14 +19,14 @@ module Colonnade
 
     # Builds matching Stage-1 `AggregateMode::Partial` and Stage-2
     # `AggregateMode::Final` `HashAggregateExec` operators from any `Plan::Aggregate`
-    # using `colonnade-engine`'s vectorized mergeable accumulators (`COUNT`, `SUM`,
+    # using `queryflow-engine`'s vectorized mergeable accumulators (`COUNT`, `SUM`,
     # `MIN`, `MAX`, `AVG`, `STDDEV_*`, `VARIANCE_*`, `APPROX_COUNT_DISTINCT` HLL,
     # `APPROX_PERCENTILE` TDigest, `COUNT(DISTINCT)`, `STRING_AGG`, `ARRAY_AGG`).
     #
     # ```
-    # if Colonnade::Distributed::PartialAggregateBuilder.supports_partial_merge?(agg_node)
-    #   partial_schema = Colonnade::Distributed::PartialAggregateBuilder.partial_schema_for(agg_node)
-    #   partial_exec = Colonnade::Distributed::PartialAggregateBuilder.build_partial(agg_node, child_exec)
+    # if QueryFlow::Distributed::PartialAggregateBuilder.supports_partial_merge?(agg_node)
+    #   partial_schema = QueryFlow::Distributed::PartialAggregateBuilder.partial_schema_for(agg_node)
+    #   partial_exec = QueryFlow::Distributed::PartialAggregateBuilder.build_partial(agg_node, child_exec)
     # end
     # ```
     module PartialAggregateBuilder
@@ -255,9 +255,9 @@ module Colonnade
     # and pushed-down filters and projections.
     #
     # ```
-    # planner = Colonnade::Distributed::DistributedPlanner.new
+    # planner = QueryFlow::Distributed::DistributedPlanner.new
     # dist_plan = planner.plan_sql(session, "SELECT region, COUNT(*) FROM events GROUP BY region")
-    # dist_plan.stage_kind # => Colonnade::Distributed::DistributedStageKind::PartialFinalAggregate
+    # dist_plan.stage_kind # => QueryFlow::Distributed::DistributedStageKind::PartialFinalAggregate
     # puts dist_plan.explain
     # ```
     class DistributedPlan
@@ -439,7 +439,7 @@ module Colonnade
     #   as `ScanOnly`.
     #
     # ```
-    # planner = Colonnade::Distributed::DistributedPlanner.new
+    # planner = QueryFlow::Distributed::DistributedPlanner.new
     # dist_plan = planner.plan_sql(session, "SELECT region, SUM(val) FROM metrics GROUP BY region")
     # puts dist_plan.explain
     # ```
@@ -480,7 +480,7 @@ module Colonnade
       # into a multi-stage `DistributedPlan`.
       #
       # ```
-      # planner = Colonnade::Distributed::DistributedPlanner.new
+      # planner = QueryFlow::Distributed::DistributedPlanner.new
       # dist_plan = planner.plan_sql(session, "SELECT host, AVG(cpu) FROM metrics GROUP BY host")
       # ```
       def plan_sql(session : Session, sql : String) : DistributedPlan
@@ -501,7 +501,7 @@ module Colonnade
       # ```
       # logical = session.sql("SELECT * FROM events ORDER BY ts DESC LIMIT 10").build
       # dist_plan = planner.plan(logical)
-      # dist_plan.stage_kind # => Colonnade::Distributed::DistributedStageKind::TopN
+      # dist_plan.stage_kind # => QueryFlow::Distributed::DistributedStageKind::TopN
       # ```
       def plan(logical_plan : LogicalPlan) : DistributedPlan
         optimized = @optimizer.optimize(logical_plan)

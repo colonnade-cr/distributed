@@ -3,24 +3,24 @@ require "json"
 require "sync"
 require "wait_group"
 require "arrow-flight"
-require "colonnade-substrait"
-require "colonnade-cluster"
-require "colonnade-engine"
+require "queryflow-substrait"
+require "queryflow-cluster"
+require "queryflow-engine"
 require "./planner"
 
-module Colonnade
+module QueryFlow
   # Multi-stage distributed query execution engine layered over Apache Arrow
   # Flight HTTP/2 gRPC transport (`arrow-flight`), Substrait Protobuf plan
-  # serialization (`Colonnade::Substrait`), and SWIM cluster gossip topology
-  # (`Colonnade::Cluster`).
+  # serialization (`QueryFlow::Substrait`), and SWIM cluster gossip topology
+  # (`QueryFlow::Cluster`).
   #
   # ```
-  # require "colonnade-distributed"
+  # require "queryflow-distributed"
   #
-  # worker = Colonnade::Distributed::FlightWorkerNode.new("worker-1", Colonnade::Session.new)
+  # worker = QueryFlow::Distributed::FlightWorkerNode.new("worker-1", QueryFlow::Session.new)
   # worker.start
   #
-  # coordinator = Colonnade::Distributed::DistributedCoordinator.new([worker.endpoint])
+  # coordinator = QueryFlow::Distributed::DistributedCoordinator.new([worker.endpoint])
   # begin
   #   batches = coordinator.execute_distributed_sql("SELECT 1 + 2 AS total")
   #   batches.each(&.release)
@@ -39,7 +39,7 @@ module Colonnade
     # Network address and identity of a remote distributed worker node.
     #
     # ```
-    # ep = Colonnade::Distributed::WorkerEndpoint.new("worker-1", "127.0.0.1", 8815)
+    # ep = QueryFlow::Distributed::WorkerEndpoint.new("worker-1", "127.0.0.1", 8815)
     # ep.uri # => "grpc://127.0.0.1:8815"
     # ```
     struct WorkerEndpoint
@@ -95,10 +95,10 @@ module Colonnade
     #   lexicographically and deals files round-robin for strict count balance.
     #
     # ```
-    # splits = Colonnade::Distributed.assign_cold_splits(
+    # splits = QueryFlow::Distributed.assign_cold_splits(
     #   ["s3://bucket/part-0.parquet", "s3://bucket/part-1.parquet"],
     #   [worker1.endpoint, worker2.endpoint],
-    #   strategy: Colonnade::Distributed::SplitAssignmentStrategy::RoundRobin,
+    #   strategy: QueryFlow::Distributed::SplitAssignmentStrategy::RoundRobin,
     # )
     # ```
     def self.assign_cold_splits(
@@ -141,8 +141,8 @@ module Colonnade
     # scanned by a `FlightWorkerService` RPC.
     #
     # ```
-    # Colonnade::Distributed::AssignedFilesContext.with_files(["part-0.parquet"]) do
-    #   Colonnade::Distributed::AssignedFilesContext.current # => ["part-0.parquet"]
+    # QueryFlow::Distributed::AssignedFilesContext.with_files(["part-0.parquet"]) do
+    #   QueryFlow::Distributed::AssignedFilesContext.current # => ["part-0.parquet"]
     # end
     # ```
     module AssignedFilesContext
@@ -243,7 +243,7 @@ module Colonnade
     # and records which files were scanned for observability/verification.
     #
     # ```
-    # table = Colonnade::Distributed::ShardedColdTable.new(schema, {
+    # table = QueryFlow::Distributed::ShardedColdTable.new(schema, {
     #   "cold/part-0.parquet" => [batch0],
     #   "cold/part-1.parquet" => [batch1],
     # })
@@ -769,7 +769,7 @@ module Colonnade
       # Reserved table name prefix used for temporary broadcast-join tables registered via `DoPut`.
       BROADCAST_PREFIX = "__broadcast_"
 
-      # Local `Colonnade::Session` backing SQL/Substrait execution and table registration.
+      # Local `QueryFlow::Session` backing SQL/Substrait execution and table registration.
       getter session : Session
 
       # Logical identifier of this worker node.
@@ -1328,7 +1328,7 @@ module Colonnade
           key_indices.each do |col_idx|
             col = dense[col_idx]
             if col.is_a?(Arrow::ConstantArray)
-              key_cols << Colonnade.materialize_if_constant(col, pool)
+              key_cols << QueryFlow.materialize_if_constant(col, pool)
             else
               key_cols << col.retain
             end
@@ -1518,7 +1518,7 @@ module Colonnade
     # shuffle-stage TTL reaper fiber and optional disk-backed shuffle spilling.
     #
     # ```
-    # worker = Colonnade::Distributed::FlightWorkerNode.new("worker-1", Colonnade::Session.new)
+    # worker = QueryFlow::Distributed::FlightWorkerNode.new("worker-1", QueryFlow::Session.new)
     # worker.start
     # puts "Listening on #{worker.endpoint}"
     # worker.stop
@@ -1527,7 +1527,7 @@ module Colonnade
       # Logical identifier of this worker node.
       getter worker_id : String
 
-      # Local `Colonnade::Session` serving tables and queries on this worker.
+      # Local `QueryFlow::Session` serving tables and queries on this worker.
       getter session : Session
 
       # Underlying `FlightWorkerService` handling Arrow Flight RPCs.
@@ -1653,7 +1653,7 @@ module Colonnade
     # `SortExec`, `LimitExec`, etc.).
     #
     # ```
-    # exchange = Colonnade::Distributed::FlightExchangeExec.for_ticket(
+    # exchange = QueryFlow::Distributed::FlightExchangeExec.for_ticket(
     #   schema,
     #   [worker1.endpoint, worker2.endpoint],
     #   Arrow::Flight::Ticket.new("sql:SELECT * FROM events"),
@@ -2265,14 +2265,14 @@ module Colonnade
       end
     end
 
-    # Multi-stage distributed query coordinator integrated with `colonnade-cluster`
+    # Multi-stage distributed query coordinator integrated with `queryflow-cluster`
     # (`NodeRole::Ingester` hot fan-out + `NodeRole::QueryWorker` cold/reduce routing),
     # pooled `FlightClientPool`, automatic `DistributedPlanner`, sharded cold splits,
     # worker-to-worker hash shuffle (for aggregates, joins, and windows), streaming
     # k-way merge-sort, per-leg retry/timeout, and partial-failure warning metadata.
     #
     # ```
-    # coordinator = Colonnade::Distributed::DistributedCoordinator.new([worker.endpoint])
+    # coordinator = QueryFlow::Distributed::DistributedCoordinator.new([worker.endpoint])
     # result = coordinator.execute_distributed_query("SELECT COUNT(*) FROM events")
     # puts "Rows: #{result.row_count}"
     # result.release
@@ -2359,7 +2359,7 @@ module Colonnade
       # peers and cold/reduce workloads to `NodeRole::QueryWorker` peers.
       #
       # ```
-      # coordinator = Colonnade::Distributed::DistributedCoordinator.from_cluster(
+      # coordinator = QueryFlow::Distributed::DistributedCoordinator.from_cluster(
       #   membership,
       #   tenant_id: "acme",
       #   allow_partial_results: true,
@@ -2702,7 +2702,7 @@ module Colonnade
       end
 
       # Serializes `plan` to official Substrait Protobuf bytes via
-      # `Colonnade::Substrait.to_bytes`, sends it to every worker over Arrow
+      # `QueryFlow::Substrait.to_bytes`, sends it to every worker over Arrow
       # Flight, and pulls results in parallel via `FlightExchangeExec`.
       #
       # ```
